@@ -24,7 +24,7 @@
     verification can be executed in local_start.
 **************************************************************************************/
 
-static LPTSTR g_lpszServiceName        = "WazuhSvc";
+static LPTSTR g_lpszServiceName        = VINDEX_SERVICE_NAME;
 static LPTSTR g_lpszServiceDisplayName = "Vindex Agent";
 static LPTSTR g_lpszServiceDescription = "Vindex Windows Agent";
 

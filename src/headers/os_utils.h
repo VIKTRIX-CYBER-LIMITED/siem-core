@@ -31,6 +31,13 @@ int w_is_file(const char * const file);
 int w_del_plist(OSList *p_list);
 
 #ifdef WIN32
+/* Resolve a Windows process executable path without opening PROCESS_ALL_ACCESS handles.
+ * Primary: handle-free NtQuerySystemInformation(SystemProcessIdInformation = 0x58) + QueryDosDeviceW.
+ * Fallback: Vista+ OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION = 0x1000) + QueryFullProcessImageNameW.
+ * Legacy XP fallback: CreateToolhelp32Snapshot(TH32CS_SNAPMODULE).
+ * Returns 1 on success (out NUL-terminated), 0 on failure. */
+int w_win32_get_process_path(DWORD pid, char *out, size_t out_len);
+
 /* Executes Wow64DisableWow64FsRedirection if the OS version supports it */
 void SafeWow64DisableWow64FsRedirection(PVOID *oldValue);
 #endif

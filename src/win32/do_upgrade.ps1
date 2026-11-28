@@ -52,15 +52,50 @@ function get-version {
 
 function remove_upgrade_files {
     Remove-Item -Path ".\upgrade\*"  -Exclude "*.log", "upgrade_result" -ErrorAction SilentlyContinue
+    Remove-Item -Path ".\vindex-agent*.msi" -ErrorAction SilentlyContinue
     Remove-Item -Path ".\wazuh-agent*.msi" -ErrorAction SilentlyContinue
     Remove-Item -Path ".\do_upgrade.ps1" -ErrorAction SilentlyContinue
 }
 
 
+function Get-UpgradeMsiItem {
+    $msi = Get-Item ".\vindex-agent*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $msi) {
+        $msi = Get-Item ".\wazuh-agent*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    return $msi
+}
+
+
+function Get-AgentServiceName {
+    if (Get-Service -Name "VindexSvc" -ErrorAction SilentlyContinue) {
+        return "VindexSvc"
+    }
+    if (Get-Service -Name "WazuhSvc" -ErrorAction SilentlyContinue) {
+        return "WazuhSvc"
+    }
+    return "VindexSvc"
+}
+
+
+function Get-AgentProcessId {
+    $proc = Get-Process -Name "vindex-agent" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $proc -and (Get-AgentServiceName) -eq "WazuhSvc") {
+        $proc = Get-Process -Name "wazuh-agent" -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+    if ($null -ne $proc) {
+        return $proc.Id
+    }
+    return $null
+}
+
+
 function get_wazuh_installation_directory {
     Start-NativePowerShell {
-        # Registry paths to check (in order of preference)
+        # Registry paths to check (in order of preference: Vindex first, then legacy Wazuh/OSSEC)
         $registryPaths = @(
+            @{Path = "HKLM:\SOFTWARE\WOW6432Node\Viktrix Cyber Limited\Vindex Agent"; Key = "WazuhInstallDir"},
+            @{Path = "HKLM:\SOFTWARE\Viktrix Cyber Limited\Vindex Agent"; Key = "WazuhInstallDir"},
             @{Path = "HKLM:\SOFTWARE\WOW6432Node\Wazuh, Inc.\Wazuh Agent"; Key = "WazuhInstallDir"},
             @{Path = "HKLM:\SOFTWARE\WOW6432Node\Wazuh\Wazuh Agent"; Key = "WazuhInstallDir"},
             @{Path = "HKLM:\SOFTWARE\WOW6432Node\ossec"; Key = "Install_Dir"}
@@ -73,7 +108,7 @@ function get_wazuh_installation_directory {
             try {
                 $WazuhInstallDir = (Get-ItemProperty -Path $reg.Path -ErrorAction SilentlyContinue).($reg.Key)
                 if ($null -ne $WazuhInstallDir) {
-                    Write-output "$(Get-Date -format u) - Found Wazuh installation at: $($reg.Path)\$($reg.Key) = $WazuhInstallDir" >> .\upgrade\upgrade.log
+                    Write-output "$(Get-Date -format u) - Found Vindex/Wazuh installation at: $($reg.Path)\$($reg.Key) = $WazuhInstallDir" >> .\upgrade\upgrade.log
                     break
                 }
             }
@@ -84,7 +119,7 @@ function get_wazuh_installation_directory {
 
         # Fallback to current directory if not found in registry
         if ($null -eq $WazuhInstallDir) {
-            Write-output "$(Get-Date -format u) - Couldn't find Wazuh in registry. Using current directory" >> .\upgrade\upgrade.log
+            Write-output "$(Get-Date -format u) - Couldn't find Vindex/Wazuh in registry. Using current directory" >> .\upgrade\upgrade.log
             $WazuhInstallDir = (Get-Location).Path.TrimEnd('\')
         }
 
@@ -94,35 +129,43 @@ function get_wazuh_installation_directory {
 
 # Check process status
 function check-process {
-    $process_id = (Get-Process wazuh-agent).id
+    $svcName = Get-AgentServiceName
+    $process_id = Get-AgentProcessId
     $counter = 10
     while($process_id -eq $null -And $counter -gt 0) {
         $counter--
-        Start-Service -Name "WazuhSvc"
+        Start-Service -Name $svcName -ErrorAction SilentlyContinue
         Start-Sleep 2
-        $process_id = (Get-Process wazuh-agent).id
+        $svcName = Get-AgentServiceName
+        $process_id = Get-AgentProcessId
     }
-    write-output "$(Get-Date -format u) - Process ID: $($process_id)." >> .\upgrade\upgrade.log
+    write-output "$(Get-Date -format u) - Service: $svcName, Process ID: $($process_id)." >> .\upgrade\upgrade.log
 }
 
-# Check new version and restart the Wazuh service
+# Check new version and restart the agent service
 function check-installation {
     $actual_version = get-version
     $counter = 5
     while($actual_version -eq $current_version -And $counter -gt 0) {
-        write-output "$(Get-Date -format u) - Waiting for the Wazuh-Agent installation to end." >> .\upgrade\upgrade.log
+        write-output "$(Get-Date -format u) - Waiting for the Vindex Agent installation to end." >> .\upgrade\upgrade.log
         $counter--
         Start-Sleep 2
         $actual_version = get-version
     }
-    write-output "$(Get-Date -format u) - Starting Wazuh-Agent service." >> .\upgrade\upgrade.log
-    Start-Service -Name "WazuhSvc"
+    $svcName = Get-AgentServiceName
+    write-output "$(Get-Date -format u) - Starting Vindex Agent service ($svcName)." >> .\upgrade\upgrade.log
+    Start-Service -Name $svcName -ErrorAction SilentlyContinue
 }
 
 # Function to extract the version from the MSI using msiexec
 function get_msi_version {
-    $msiPath = (Get-Item ".\wazuh-agent*.msi").FullName
-    write-output "$(Get-Date -format u) - Extracting the version from MSI file." >> .\upgrade\upgrade.log
+    $msiItem = Get-UpgradeMsiItem
+    if ($null -eq $msiItem) {
+        write-output "$(Get-Date -format u) - No upgrade MSI found." >> .\upgrade\upgrade.log
+        return $null
+    }
+    $msiPath = $msiItem.FullName
+    write-output "$(Get-Date -format u) - Extracting the version from MSI file ($($msiItem.Name))." >> .\upgrade\upgrade.log
     try {
         # Extracting the version using msiexec and waiting for it to complete
         Start-Process -FilePath "msiexec.exe" -ArgumentList "/a", "`"$msiPath`"", "/qn", "TARGETDIR=$env:TEMP", "/lv*", "`".\upgrade\msi_output.txt`"" -Wait
@@ -180,12 +223,21 @@ function install {
     )
 
     kill -processname win32ui -ErrorAction SilentlyContinue -Force
-    Stop-Service -Name "WazuhSvc"
+    foreach ($svc in @("VindexSvc", "WazuhSvc")) {
+        if (Get-Service -Name $svc -ErrorAction SilentlyContinue) {
+            Stop-Service -Name $svc -ErrorAction SilentlyContinue
+        }
+    }
     Remove-Item .\upgrade\upgrade_result -ErrorAction SilentlyContinue
     write-output "$(Get-Date -format u) - Starting upgrade process." >> .\upgrade\upgrade.log
 
     try {
-        $msiPath = (Get-Item ".\wazuh-agent*.msi").Name
+        $msiItem = Get-UpgradeMsiItem
+        if ($null -eq $msiItem) {
+            write-output "$(Get-Date -format u) - No upgrade MSI found." >> .\upgrade\upgrade.log
+            return -1
+        }
+        $msiPath = $msiItem.Name
 
         if ($msi_new_version -ne $null -and $msi_new_version -eq $current_version) {
             write-output "$(Get-Date -format u) - Reinstalling the same version." >> .\upgrade\upgrade.log
@@ -278,7 +330,8 @@ if ($msi_new_version -eq $null) {
     write-output "$(Get-Date -format u) - Skipping on-disk version check: the MSI version could not be determined." >> .\upgrade\upgrade.log
     $version_ok = $true
 } else {
-    $version_ok = ("v$new_version" -eq $msi_new_version)
+    $msi_base_version = ($msi_new_version -replace '^(v[0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+$', '$1')
+    $version_ok = (("v$new_version" -eq $msi_new_version) -Or ("v$new_version" -eq $msi_base_version))
 }
 
 if ($msi_exit_code -ne 0 -Or (-Not $version_ok) -Or ($status -ne "connected")) {

@@ -2,7 +2,7 @@
   "product": "Vindex Agent",
   "vendor": "Viktrix Cyber Limited",
   "version": "4.14.9",
-  "revision": "1",
+  "revision": "2",
   "manager_compatibility": "Wazuh manager >= 4.14.9 (agents must not be newer than the manager)",
   "source": {
     "repository": "https://github.com/VIKTRIX-CYBER-LIMITED/siem-core",
@@ -29,7 +29,7 @@
   },
   "assets_from": {
     "repository": "soc-ai-triage",
-    "commit": "b46a0d6bd",
+    "commit": "8fde61c7e",
     "files": {
       "common/sysmon/sysmon-baseline.xml": "deploy/windows/endpoint/sysmon-baseline.xml",
       "common/active-response/windows/*": "scripts/wazuh_ar/soc-*.cmd, soc-*.ps1",
@@ -38,7 +38,8 @@
     }
   },
   "artifacts": [
-    "vindex-agent-4.14.9-1.msi",
+    "vindex-agent-4.14.9-2.msi",
+    "vindex-agent-4.14.9-2-win-debug-symbols.tar.xz",
     "vindex-agent_4.14.9-1_amd64.deb",
     "vindex-agent_4.14.9-1_arm64.deb",
     "vindex-agent-4.14.9-1.x86_64.rpm",

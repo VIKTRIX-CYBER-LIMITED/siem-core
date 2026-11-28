@@ -1,4 +1,4 @@
-# Wazuh ≥4.2 stateful AR overlay (Windows). Stock block is netsh.exe; this
+﻿# Wazuh ≥4.2 stateful AR overlay (Windows). Stock block is netsh.exe; this
 # script is only the signed-ack overlay. One JSON line on STDIN; check_keys
 # handshake on add; HMAC ack via sidecar or SOC_ACK_* env.
 # https://documentation.wazuh.com/current/user-manual/capabilities/active-response/custom-active-response-scripts.html
@@ -6,7 +6,8 @@ param([switch]$Readback, [switch]$Revert)
 
 $RulePrefix = 'SOC-block-'
 $SidecarName = 'soc-block-ip.secrets.json'
-$ArLog = 'C:\Program Files (x86)\ossec-agent\active-response\active-responses.log'
+$ArDir = if ($PSScriptRoot) { Split-Path -Parent $PSScriptRoot } else { 'C:\Program Files (x86)\ossec-agent\active-response' }
+$ArLog = Join-Path $ArDir 'active-responses.log'
 
 $stdin = New-Object System.IO.StreamReader([Console]::OpenStandardInput())
 $stdout = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput())

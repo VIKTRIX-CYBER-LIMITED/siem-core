@@ -11,7 +11,12 @@
 #ifndef OS_WIN_H
 #define OS_WIN_H
 
-/* Install the WAZUH-HIDS agent service */
+/* Single C source of truth for the Windows SCM service name. */
+#ifndef VINDEX_SERVICE_NAME
+#define VINDEX_SERVICE_NAME "VindexSvc"
+#endif
+
+/* Install the Vindex agent service */
 int InstallService(char *path);
 
 /* Uninstall the WAZUH-HIDS agent service */

@@ -9,6 +9,7 @@
  */
 
 #include "setup-shared.h"
+#include "os_win.h"
 
 
 /* Set up Windows after installation */
@@ -29,8 +30,8 @@ int main(int argc, char **argv)
         return (0);
     }
 
-    /* Configure Wazuh for automatic startup */
-    system("sc config WazuhSvc start= auto");
+    /* Configure Vindex agent for automatic startup */
+    system("sc config " VINDEX_SERVICE_NAME " start= auto");
 
     /* Change permissions */
     if (checkVista()) {

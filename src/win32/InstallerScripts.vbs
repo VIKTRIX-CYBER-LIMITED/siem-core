@@ -387,6 +387,11 @@ Public Function CheckSvcRunning()
         Session.Property("WAZUHRUNNING") = "Running"
     End If
 
+    Set objExec = WshShell.Exec(scPath & " query VindexSvc")
+    If IsStateRunning(objExec.StdOut.ReadAll()) Then
+        Session.Property("VINDEXRUNNING") = "Running"
+    End If
+
     CheckSvcRunning = 0
 End Function
 
@@ -434,25 +439,55 @@ Public Function CheckPendingConflict()
 End Function
 
 Public Function KillGUITask()
+    On Error Resume Next
     Set WshShell = CreateObject("WScript.Shell")
 
     taskkillcommand = "taskkill.exe /f /im win32ui.exe"
     WshShell.run taskkillcommand, 0, True
 
+    KillGUITask = 0
 End Function
 
-Public Function StartWazuhSvc()
-    ' One NET START can land while the replaced agent is still exiting and fail silently,
-    ' leaving the upgraded agent stopped. Retry until the service reports RUNNING (about 60s).
+Private Function IsProcessRunning(WshShell, imageName)
+    On Error Resume Next
+    Dim tasklistPath, objExec, output
+    IsProcessRunning = False
+    tasklistPath = WshShell.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\tasklist.exe"
+    Set objExec = WshShell.Exec(tasklistPath & " /FI ""IMAGENAME eq " & imageName & """ /NH")
+    If Err.Number = 0 Then
+        output = objExec.StdOut.ReadAll()
+        If InStr(1, output, imageName, vbTextCompare) > 0 Then
+            IsProcessRunning = True
+        End If
+    End If
+End Function
+
+Public Function StartVindexSvc()
+    ' Before starting VindexSvc, wait up to 15s for any exiting legacy wazuh-agent.exe
+    ' process to terminate (and force-terminate on timeout) so two agent PIDs never
+    ' share client.keys or rids counters concurrently.
+    ' Then retry NET START VindexSvc until the service reports RUNNING (about 60s).
+    On Error Resume Next
     Set WshShell = CreateObject("WScript.Shell")
     scPath = WshShell.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\sc.exe"
+
+    Dim waitAttempt
+    For waitAttempt = 1 To 15
+        If Not IsProcessRunning(WshShell, "wazuh-agent.exe") Then Exit For
+        WshShell.run "cmd /c ping -n 2 127.0.0.1 >nul", 0, True
+    Next
+    If IsProcessRunning(WshShell, "wazuh-agent.exe") Then
+        WshShell.run "taskkill.exe /f /im wazuh-agent.exe", 0, True
+        WshShell.run "cmd /c ping -n 2 127.0.0.1 >nul", 0, True
+    End If
+
     For attempt = 1 To 12
-        WshShell.run "NET START WazuhSvc", 0, True
-        Set objExec = WshShell.Exec(scPath & " query WazuhSvc")
+        WshShell.run "NET START VindexSvc", 0, True
+        Set objExec = WshShell.Exec(scPath & " query VindexSvc")
         If IsStateRunning(objExec.StdOut.ReadAll()) Then Exit For
         WshShell.run "cmd /c ping -n 6 127.0.0.1 >nul", 0, True
     Next
-    StartWazuhSvc = 0
+    StartVindexSvc = 0
 End Function
 
 Public Function SetWazuhPermissions()
@@ -520,10 +555,12 @@ Public Function CreateDumpRegistryKey()
     Set objServices = objLocator.ConnectServer(".", "root\default", "", "", , , , objCtx)
     Set oReg = objServices.Get("StdRegProv")
 
-    strKeyPath = "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\wazuh-agent.exe"
+    strKeyPath = "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\vindex-agent.exe"
+    legacyKeyPath = "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\wazuh-agent.exe"
 
+    oReg.DeleteKey HKEY_LOCAL_MACHINE, legacyKeyPath
     oReg.CreateKey HKEY_LOCAL_MACHINE, strKeyPath
-    oReg.SetExpandedStringValue HKEY_LOCAL_MACHINE, strKeyPath, "DumpFolder",  "%LOCALAPPDATA%\WazuhCrashDumps"
+    oReg.SetExpandedStringValue HKEY_LOCAL_MACHINE, strKeyPath, "DumpFolder",  "%LOCALAPPDATA%\VindexCrashDumps"
     oReg.SetDWORDValue HKEY_LOCAL_MACHINE, strKeyPath, "DumpType", 2
 
     Set objCtx = Nothing

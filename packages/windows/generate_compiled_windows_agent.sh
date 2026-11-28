@@ -11,6 +11,7 @@ BUILD_DOCKER="yes"
 DOCKER_TAG="latest"
 CA_NAME="Microsoft Identity Verification Root Certificate Authority 2020"
 CUSTOM_CODE_VOL=""
+SOURCES_DIR=""
 DOCKERFILE_PATH="./"
 DOCKER_IMAGE_NAME="compile_windows_agent"
 TAG=$1
@@ -110,6 +111,7 @@ main() {
             ;;
         "--sources")
             if [ -n "$2" ]; then
+                SOURCES_DIR="$2"
                 CUSTOM_CODE_VOL="-v $2:/local-src:Z"
                 shift 2
             else
@@ -132,7 +134,8 @@ main() {
 
     if [ -z "${CUSTOM_CODE_VOL}" ]; then
         cd ../..
-        CUSTOM_CODE_VOL="-v $(pwd):/local-src:Z"
+        SOURCES_DIR="$(pwd)"
+        CUSTOM_CODE_VOL="-v ${SOURCES_DIR}:/local-src:Z"
         cd packages/windows
     fi
 
@@ -140,11 +143,17 @@ main() {
         docker build -t ${DOCKER_IMAGE_NAME}:${DOCKER_TAG} ./ || exit 1
     fi
 
+    ENV_ARGS=()
     if [ -n "${BRANCH}" ]; then
-        ENV_BRANCH="-e BRANCH=${BRANCH}"
+        ENV_ARGS+=(-e "BRANCH=${BRANCH}")
+    elif [ -n "${SOURCES_DIR}" ]; then
+        HOST_SHORT_COMMIT="$(git -C "${SOURCES_DIR}" rev-parse --short=7 HEAD 2>/dev/null || true)"
+        if [ -n "${HOST_SHORT_COMMIT}" ]; then
+            ENV_ARGS+=(-e "SHORT_COMMIT=${HOST_SHORT_COMMIT}")
+        fi
     fi
 
-    docker run --rm -v ${OUTDIR}:/shared ${CUSTOM_CODE_VOL} ${ENV_BRANCH} ${DOCKER_IMAGE_NAME}:${DOCKER_TAG} ${JOBS} ${DEBUG} ${ZIP_NAME} ${TRUST_VERIFICATION} "${CA_NAME}" || exit 1
+    docker run --rm -v ${OUTDIR}:/shared ${CUSTOM_CODE_VOL} "${ENV_ARGS[@]}" ${DOCKER_IMAGE_NAME}:${DOCKER_TAG} ${JOBS} ${DEBUG} ${ZIP_NAME} ${TRUST_VERIFICATION} "${CA_NAME}" || exit 1
     echo "Package $(ls -Art ${OUTDIR} | tail -n 1) added to ${OUTDIR}."
 
     exit 0

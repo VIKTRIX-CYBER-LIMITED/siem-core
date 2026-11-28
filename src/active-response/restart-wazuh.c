@@ -9,6 +9,9 @@
 
 #include "active_responses.h"
 #include "dll_load_notify.h"
+#ifdef WIN32
+#include "win32/os_win.h"
+#endif
 
 int main (int argc, char **argv) {
 #ifdef WIN32
@@ -42,10 +45,11 @@ int main (int argc, char **argv) {
 #else
     char cmd[OS_MAXSTR + 1];
 
-    snprintf(cmd, OS_MAXSTR, "%%WINDIR%%\\system32\\net.exe stop WazuhSvc");
+    /* Stop ignores non-zero exit if the service is already stopped, then starts VindexSvc. */
+    snprintf(cmd, OS_MAXSTR, "%%WINDIR%%\\system32\\net.exe stop %s", VINDEX_SERVICE_NAME);
     system(cmd);
 
-    snprintf(cmd, OS_MAXSTR, "%%WINDIR%%\\system32\\net.exe start WazuhSvc");
+    snprintf(cmd, OS_MAXSTR, "%%WINDIR%%\\system32\\net.exe start %s", VINDEX_SERVICE_NAME);
     system(cmd);
 #endif
 

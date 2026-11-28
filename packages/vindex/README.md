@@ -12,18 +12,22 @@ next branch is cut when the manager is upgraded.
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| Package | `vindex-agent-4.14.9-1.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
+| Package | `vindex-agent-4.14.9-2.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
 | Enrolment | `INSTALL_CODE=` or install-code page | `install.sh --code` or `vindex-agent enrol` | `vindex-agent enrol` |
 | Telemetry extras | Sysmon with `sysmon-baseline.xml` | auditd + `50-soc-audit.rules`, audit.log collected | none (unified logs from the agent) |
 | SOC response scripts | `soc-block-ip*`, `soc-hash-file`, `soc-investigate-ip` | `soc-block-ip` | none |
 | Housekeeping | `Vindex Sysmon archive prune` task; Sysmon log capped at 256 MB, overwriting | none | none |
 
 "Wazuh" is replaced wherever a customer sees it: product name, publisher, Add/Remove Programs,
-service display name, file properties, the agent manager window, Start menu, installer pages,
+Windows service name (`VindexSvc`, display name `Vindex Agent`), Windows primary daemon binary
+(`vindex-agent.exe`), file properties, the agent manager window, Start menu, installer pages,
 package metadata, systemd description, and CLI output. Deliberately unchanged:
-- **Paths and identifiers:** install paths, the service name `WazuhSvc`, the `wazuh-agent`
-  unit and binaries, the `wazuh` user and group, the `audit-wazuh-*` audit keys, and the agent's
-  protocol banner. The manager, upgrades and the SOC's rules depend on them.
+- **Paths and internal/Linux contracts:** Windows install directory (`C:\Program Files (x86)\ossec-agent\`),
+  Windows helper filenames (`win32ui.exe`, `agent-auth.exe`, `manage_agents.exe`, `restart-wazuh.exe`),
+  `ARGV0="wazuh-agent"` (`wazuh-agent.state`), MSI `UpgradeCode` (`F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0`),
+  Linux `wazuh-agent` unit/binaries, the `wazuh` user and group, the `audit-wazuh-*` audit keys, and
+  the agent's manager wire protocol banner (`Wazuh v4.14.9`). Upgrades, manager active-response
+  contracts, and SOC rules depend on them.
 - **GPL attribution:** the copyright notices and "Based on Wazuh" lines stay.
 
 Assets from soc-ai-triage are copied unchanged (see `manifest.json`, `assets_from`): the Sysmon
@@ -46,10 +50,14 @@ VINDEX_DOWNLOAD_BASE=https://<bucket-host>/agent/4.14.9-1 packages/vindex/linux/
 packages/vindex/macos/build-macos-pkg.sh <upstream> ~/build/dist
 ```
 
-- **Windows:** cross-compiles the agent from this tree (upstream mingw builder), then links the
-  MSI with WiX 3.14 under Wine (`windows/msi-builder`). Wine cannot write WiX cabinets, so
-  `embed_cab.py` builds and embeds the cabinet with msitools. The result holds the official
-  4.14.9 file set plus the 10 Vindex files.
+- **Windows:** cross-compiles the agent from this tree (upstream mingw builder), archives
+  unstripped debug symbols indexed by stripped SHA-256 (`vindex-agent-4.14.9-2-win-debug-symbols.tar.xz`),
+  strips compiled PEs with `i686-w64-mingw32-strip --strip-unneeded` (shrinking the MSI from ~38 MB to
+  ~6–8 MB while verifying `DllCharacteristics` and `.rsrc` integrity), optionally runs external host
+  Authenticode signing hooks outside Docker/Wine, then links the MSI with WiX 3.14 under Wine
+  (`windows/msi-builder`, `embed_cab.py`) and enforces the MSI table leak/sequence gate. Close
+  `services.msc` before upgrading or rolling back between `-1` (`WazuhSvc`) and `-2` (`VindexSvc`)
+  to avoid Windows SCM `ERROR_SERVICE_MARKED_FOR_DELETE` (1072) handle locks.
 - **Linux:** repackages the official packages as `vindex-agent` and writes `install.sh` with
   this build's checksums pinned.
 - **macOS:** wraps the official signed component in a Vindex product archive and adds
@@ -136,7 +144,7 @@ agent/latest/install.sh                          (copy of the current release's 
   `VINDEX_MANAGER_PORT`, `VINDEX_PROTOCOL`
 - `SYSMON` (`install` | `required` | `skip`), `SYSMON_CONFIG` (`keep` | `replace`), `SYSMON_ZIP`
 
-A fresh install with a manager (`INSTALL_CODE`, `VINDEX_MANAGER` or `ADDRESS`) starts `WazuhSvc`
+A fresh install with a manager (`INSTALL_CODE`, `VINDEX_MANAGER` or `ADDRESS`) starts `VindexSvc`
 when it finishes, so the agent enrols without a reboot. Without a manager the service stays stopped
 until one is configured. A failed start does not fail the install.
 

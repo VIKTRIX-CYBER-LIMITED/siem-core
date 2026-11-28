@@ -73,7 +73,7 @@ function BuildWazuhMsi(){
             $signOptions += "/a"
         }
 
-        # Define files to sign
+        # Define files to sign (PEs including MinGW runtime DLLs + shipped Vindex .ps1 scripts)
         $filesToSign = @(
             ".\*.exe",
             ".\InstallerScripts.vbs",
@@ -83,24 +83,40 @@ function BuildWazuhMsi(){
             "..\shared_modules\dbsync\build\bin\dbsync.dll",
             "..\shared_modules\rsync\build\bin\rsync.dll",
             "..\wazuh_modules\syscollector\build\bin\syscollector.dll",
-            "..\syscheckd\build\bin\libfimdb.dll"
+            "..\syscheckd\build\bin\libfimdb.dll",
+            "..\..\packages\vindex\windows\vindex-endpoint-setup.ps1",
+            "..\..\packages\vindex\common\active-response\windows\soc-block-ip.ps1",
+            "..\..\packages\vindex\common\active-response\windows\soc-hash-file.ps1",
+            "..\..\packages\vindex\common\active-response\windows\soc-investigate-ip.ps1"
         )
 
         # Sign the files
         foreach ($file in $filesToSign) {
             Write-Host "Signing $file..."
             & $SIGNTOOL_EXE sign $signOptions /tr http://timestamp.digicert.com /fd SHA256 /td SHA256 $file
+            if ($LASTEXITCODE -ne 0) {
+                throw "signtool.exe failed signing $file (exit $LASTEXITCODE)"
+            }
         }
     }
 
     Write-Host "Building MSI installer..."
 
     & $CANDLE_EXE -nologo .\wazuh-installer.wxs -out "wazuh-installer.wixobj" -ext WixUtilExtension -ext WixUiExtension
+    if ($LASTEXITCODE -ne 0) {
+        throw "candle.exe failed (exit $LASTEXITCODE)"
+    }
     & $LIGHT_EXE ".\wazuh-installer.wixobj" -out $MSI_NAME -ext WixUtilExtension -ext WixUiExtension
+    if ($LASTEXITCODE -ne 0) {
+        throw "light.exe failed (exit $LASTEXITCODE)"
+    }
 
     if($SIGN -eq "yes"){
         Write-Host "Signing $MSI_NAME..."
         & $SIGNTOOL_EXE sign $signOptions /tr http://timestamp.digicert.com /d $MSI_NAME /fd SHA256 /td SHA256 $MSI_NAME
+        if ($LASTEXITCODE -ne 0) {
+            throw "signtool.exe failed signing $MSI_NAME (exit $LASTEXITCODE)"
+        }
     }
 }
 
@@ -147,7 +163,7 @@ function ExtractDebugSymbols(){
   #compress every pdb file in current folder
 	$pdbFiles = Get-ChildItem -Filter ".\*.pdb"
 
-    $ZIP_NAME = $MSI_NAME -replace 'wazuh-agent', 'wazuh-agent-debug-symbols' -replace '\.msi$', '.zip'
+    $ZIP_NAME = $MSI_NAME -replace '(wazuh|vindex)-agent', '$1-agent-debug-symbols' -replace '\.msi$', '.zip'
 
 	Write-Host "Compressing debug symbols to $ZIP_NAME"
 	Compress-Archive -Path $pdbFiles -Force -DestinationPath "$ZIP_NAME"

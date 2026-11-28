@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
-    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
+    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9.2" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
         <Package Description="Vindex Agent connects this device to the Vindex security console: log analysis, file integrity monitoring, intrusion detection, Sysmon telemetry and policy monitoring. Based on the Wazuh agent (GPLv2)." Comments="vindex-agent" InstallerVersion="200" Compressed="yes" />
         <Media Id="1" Cabinet="simple.cab" EmbedCab="yes" CompressionLevel="high" />
 
@@ -90,6 +90,10 @@
             <RegistrySearch Id="WazuhInstalled" Type="raw" Root="HKLM" Key="System\CurrentControlSet\Services\WazuhSvc" Name="DisplayName" />
         </Property>
 
+        <Property Id="VINDEXINSTALLED">
+            <RegistrySearch Id="VindexInstalled" Type="raw" Root="HKLM" Key="System\CurrentControlSet\Services\VindexSvc" Name="DisplayName" />
+        </Property>
+
         <CustomAction Id="LaunchApplication" BinaryKey="WixCA" DllEntry="WixQuietExec"/>
 
         <!-- This script will remove all of the files and folders from the root folder on uninstall, *except* some files indicated in RemoveAllScript.vbs. -->
@@ -134,15 +138,16 @@
         <CustomAction Id="CustomAction_InstallerScripts" BinaryKey="InstallerScripts" VBScriptCall="config" HideTarget="yes" Return="check" Execute="commit" Impersonate="no"/>
         <CustomAction Id="SetWazuhPermissions" BinaryKey="InstallerScripts" VBScriptCall="SetWazuhPermissions" Return="check" Execute="commit" Impersonate="no"/>
 
-        <!-- Explicitely stopping and deleting the OSSEC service to install new Wazuh service -->
+        <!-- Explicitly stopping and deleting the OSSEC service to install new Vindex service -->
         <CustomAction Id="StopOssecService" Directory="APPLICATIONFOLDER" ExeCommand="NET STOP OssecSvc" Execute="deferred" Impersonate="no" Return="ignore" />
         <CustomAction Id="DeleteOssecService" Directory="APPLICATIONFOLDER" ExeCommand="SC DELETE OssecSvc" Execute="deferred" Impersonate="no" Return="ignore" />
-        <CustomAction Id="StartWazuhSvc" BinaryKey="InstallerScripts" VBScriptCall="StartWazuhSvc" Return="check" Execute="immediate" Impersonate="no"/>
+        <CustomAction Id="StartVindexSvc" BinaryKey="InstallerScripts" VBScriptCall="StartVindexSvc" Return="check" Execute="immediate" Impersonate="no"/>
         <!-- Commit, not immediate: it runs elevated even when msiexec was not, and after CustomAction_InstallerScripts has written ossec.conf. -->
-        <CustomAction Id="StartWazuhSvcFirstInstall" BinaryKey="InstallerScripts" VBScriptCall="StartWazuhSvc" Return="ignore" Execute="commit" Impersonate="no"/>
+        <CustomAction Id="StartVindexSvcFirstInstall" BinaryKey="InstallerScripts" VBScriptCall="StartVindexSvc" Return="ignore" Execute="commit" Impersonate="no"/>
 
-        <!-- Close the Wazuh agent GUI -->
-        <CustomAction Id="CloseGUI" BinaryKey="InstallerScripts" VBScriptCall="KillGUITask" Return="check" Execute="deferred" Impersonate="no"/>
+        <!-- Close the Vindex agent GUI before InstallValidate (immediate so it prevents FilesInUse prompts/reboots) and again elevated before RemoveFiles -->
+        <CustomAction Id="CloseGUI" BinaryKey="InstallerScripts" VBScriptCall="KillGUITask" Return="ignore" Execute="immediate"/>
+        <CustomAction Id="CloseGUIDeferred" BinaryKey="InstallerScripts" VBScriptCall="KillGUITask" Return="ignore" Execute="deferred" Impersonate="no"/>
 
         <!-- Vindex custom actions. WixQuietExec runs PowerShell without a console window; its output goes to the MSI log. -->
         <CustomAction Id="SetVindexInExecute" Property="VINDEX_IN_EXECUTE" Value="1" />
@@ -182,8 +187,9 @@
             <Custom Action="SetOSVersion11" Before="SetCustomActionDataValue">BUILDVERSION = "14393" AND MsiNTProductType &gt; 1</Custom>
             <Custom Action="SetOSVersion12" Before="SetCustomActionDataValue">BUILDVERSION = "17763" AND MsiNTProductType &gt; 1</Custom>
 
-            <!-- Close the GUI -->
-            <Custom Action="CloseGUI" Before="InstallFinalize"></Custom>
+            <!-- Close the GUI before InstallValidate so win32ui.exe never triggers FilesInUse or a reboot -->
+            <Custom Action="CloseGUI" Before="InstallValidate"></Custom>
+            <Custom Action="CloseGUIDeferred" Before="RemoveFiles"></Custom>
 
             <!-- Set deployment values -->
             <Custom Action="SetWazuhManager" Before="SetCustomActionDataValue">ADDRESS &lt;&gt; "" AND VINDEX_MANAGER = ""</Custom>
@@ -214,10 +220,10 @@
             <Custom Action="SetWazuhPermissions" After="SetCustomActionDataForSetWazuhPermissions">(WIX_UPGRADE_DETECTED) OR (PATCH)</Custom>
 
             <!-- Start services if necessary -->
-            <Custom Action="StartWazuhSvc" After="InstallFinalize">((WIX_UPGRADE_DETECTED) OR (PATCH)) AND ((OSSECRUNNING = "Running") OR (WAZUHRUNNING = "Running"))</Custom>
+            <Custom Action="StartVindexSvc" After="InstallFinalize">((WIX_UPGRADE_DETECTED) OR (PATCH)) AND ((OSSECRUNNING = "Running") OR (WAZUHRUNNING = "Running") OR (VINDEXRUNNING = "Running"))</Custom>
 
             <!-- Vindex: a fresh install with a manager (VINDEX_MANAGER, ADDRESS or a valid INSTALL_CODE) starts the agent; without one it stays stopped. -->
-            <Custom Action="StartWazuhSvcFirstInstall" Before="InstallFinalize">(NOT WIX_UPGRADE_DETECTED) AND (NOT PATCH) AND (NOT Installed) AND (VINDEX_MANAGER &lt;&gt; "")</Custom>
+            <Custom Action="StartVindexSvcFirstInstall" Before="InstallFinalize">(NOT WIX_UPGRADE_DETECTED) AND (NOT PATCH) AND (NOT Installed) AND (VINDEX_MANAGER &lt;&gt; "")</Custom>
 
             <!-- Stop the service as soon as possible on uninstall, and only on uninstall, in order to unlock the files and folders that must be deleted. -->
 			<Custom Action="SetRemoveAllDataValue" Before="InstallFinalize">(NOT UPGRADINGPRODUCTCODE) AND (REMOVE="ALL")</Custom>
@@ -299,17 +305,21 @@
                     <Component Id="MANAGE_AGENTS.EXE" DiskId="1" Guid="C15C5883-00FB-41D7-B7E6-53C8BC30761F">
                         <File Id="MANAGE_AGENTS.EXE" Name="manage_agents.exe" Source="manage_agents.exe" />
                     </Component>
-                    <Component Id="WAZUH_AGENT_EVENTCHANNEL.EXE" DiskId="1" Guid="044E7997-12B6-4178-BD00-B90500DBA53F">
-                        <File Id="WAZUH_AGENT_EVENTCHANNEL.EXE" Name="wazuh-agent.exe" Source="wazuh-agent-eventchannel.exe" />
-                        <ServiceInstall Name="WazuhSvc" Type="ownProcess" Start="auto" ErrorControl="normal" Description="Vindex Windows Agent" DisplayName="Vindex Agent" Id="svc_install_eventchannel" />
-                        <ServiceControl Id="svc_uninstall_eventchannel" Name="WazuhSvc" Remove="uninstall" Stop="both" Wait="yes" />
+                    <Component Id="VINDEX_AGENT_EVENTCHANNEL.EXE" DiskId="1" Guid="89222BAA-4250-5339-B61E-EEFC614F56B8">
+                        <File Id="VINDEX_AGENT_EVENTCHANNEL.EXE" Name="vindex-agent.exe" Source="wazuh-agent-eventchannel.exe" KeyPath="yes" />
+                        <ServiceInstall Name="VindexSvc" Type="ownProcess" Start="auto" ErrorControl="normal" Description="Vindex Windows Agent" DisplayName="Vindex Agent" Id="svc_install_eventchannel" />
+                        <ServiceControl Id="svc_uninstall_eventchannel" Name="VindexSvc" Remove="uninstall" Stop="both" Wait="yes" />
                         <Condition>VersionNT &gt;= 600</Condition>
                     </Component>
-                    <Component Id="WAZUH_AGENT.EXE" DiskId="1" Guid="5CCEA6DC-8434-4137-9486-55AE3949266B">
-                        <File Id="WAZUH_AGENT.EXE" Name="wazuh-agent.exe" Source="wazuh-agent.exe" />
-                        <ServiceInstall Name="WazuhSvc" Type="ownProcess" Start="auto" ErrorControl="normal" Description="Vindex Windows Agent" DisplayName="Vindex Agent" Id="svc_install" />
-                        <ServiceControl Id="ServiceControl" Name="WazuhSvc" Stop="both" Remove="uninstall" Wait="yes" />
+                    <Component Id="VINDEX_AGENT.EXE" DiskId="1" Guid="576DCACD-1BB7-55F1-AB1D-480368574A5E">
+                        <File Id="VINDEX_AGENT.EXE" Name="vindex-agent.exe" Source="wazuh-agent.exe" KeyPath="yes" />
+                        <ServiceInstall Name="VindexSvc" Type="ownProcess" Start="auto" ErrorControl="normal" Description="Vindex Windows Agent" DisplayName="Vindex Agent" Id="svc_install" />
+                        <ServiceControl Id="ServiceControl" Name="VindexSvc" Stop="both" Remove="uninstall" Wait="yes" />
                         <Condition>VersionNT &lt; 600</Condition>
+                    </Component>
+                    <Component Id="MIGRATE_LEGACY_WAZUH_SVC" Guid="ACB581A6-7E53-5EE6-98EB-2D1F62FEB447" KeyPath="yes">
+                        <CreateFolder />
+                        <ServiceControl Id="StopRemoveLegacyWazuhSvc" Name="WazuhSvc" Stop="both" Remove="both" Wait="yes" />
                     </Component>
                     <Component Id="VISTA_SEC.TXT" DiskId="1" Guid="20EF5801-369B-4EC2-87A2-59DCE56308D9">
                         <File Id="VISTA_SEC.TXT" Name="vista_sec.txt" Source="vista_sec.txt" />
@@ -717,8 +727,9 @@
             <ComponentRef Id="LIBGCC_S_DW2_1.DLL" />
             <ComponentRef Id="LIBSTDCPP_6.DLL" />
             <ComponentRef Id="MANAGE_AGENTS.EXE" />
-            <ComponentRef Id="WAZUH_AGENT_EVENTCHANNEL.EXE" />
-            <ComponentRef Id="WAZUH_AGENT.EXE" />
+            <ComponentRef Id="VINDEX_AGENT_EVENTCHANNEL.EXE" />
+            <ComponentRef Id="VINDEX_AGENT.EXE" />
+            <ComponentRef Id="MIGRATE_LEGACY_WAZUH_SVC" />
             <ComponentRef Id="VISTA_SEC.TXT" />
             <ComponentRef Id="RESTART_WAZUH.EXE" />
             <ComponentRef Id="VINDEX_AR_SOC_BLOCK_IP_CMD" />

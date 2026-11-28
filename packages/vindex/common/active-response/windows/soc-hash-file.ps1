@@ -1,4 +1,4 @@
-# Wazuh ≥4.2 read-only hash AR (Windows). One JSON line on STDIN.
+﻿# Wazuh ≥4.2 read-only hash AR (Windows). One JSON line on STDIN.
 # Hashes an existing file under user/profile or Temp/Downloads/AppData, on a local drive-letter
 # path only (UNC, \\?\ and \\.\ paths are refused: no SMB egress).
 # Registered roots (System32/SysWOW64, Defender platform/tool trees — spec 275; Program
@@ -13,7 +13,8 @@
 # Timeout ≤15s for Get-FileHash. Signature verification is the endpoint's own
 # (WinVerifyTrust through the cmdlet) — the manager never parses binaries.
 # https://documentation.wazuh.com/current/user-manual/capabilities/active-response/custom-active-response-scripts.html
-$ArLog = 'C:\Program Files (x86)\ossec-agent\active-response\active-responses.log'
+$ArDir = if ($PSScriptRoot) { Split-Path -Parent $PSScriptRoot } else { 'C:\Program Files (x86)\ossec-agent\active-response' }
+$ArLog = Join-Path $ArDir 'active-responses.log'
 $HashTimeoutSec = 15
 
 # Mirrors the pipeline's registered image roots exactly (core/provenance_claims.py

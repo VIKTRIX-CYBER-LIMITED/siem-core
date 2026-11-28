@@ -1,7 +1,8 @@
-# Read-only Windows dest-IP investigation from one Wazuh JSON request.
+﻿# Read-only Windows dest-IP investigation from one Wazuh JSON request.
 # The result names a live connection's process and signature; no endpoint state changes.
 # https://documentation.wazuh.com/current/user-manual/capabilities/active-response/custom-active-response-scripts.html
-$ArLog = 'C:\Program Files (x86)\ossec-agent\active-response\active-responses.log'
+$ArDir = if ($PSScriptRoot) { Split-Path -Parent $PSScriptRoot } else { 'C:\Program Files (x86)\ossec-agent\active-response' }
+$ArLog = Join-Path $ArDir 'active-responses.log'
 
 $stdin = New-Object System.IO.StreamReader([Console]::OpenStandardInput())
 

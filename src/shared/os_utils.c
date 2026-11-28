@@ -13,8 +13,9 @@
 
 #ifdef WIN32
 #include <tlhelp32.h>
-#include <psapi.h>
 #include <windows.h>
+#include <wchar.h>
+#include <limits.h>
 #endif
 
 #ifndef WIN32
@@ -179,49 +180,333 @@ int w_del_plist(OSList *p_list)
 
 #ifdef WIN32
 
-/* Set Debug privilege
- * See: "How to obtain a handle to any process with SeDebugPrivilege"
- * http://support.microsoft.com/kb/131065/en-us
- */
-int w_os_win32_setdebugpriv(HANDLE h, int en)
+#ifndef PROCESS_QUERY_LIMITED_INFORMATION
+#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+#endif
+
+typedef LONG vindex_ntstatus_t;
+
+typedef struct _vindex_unicode_string {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR  Buffer;
+} vindex_unicode_string_t;
+
+typedef struct _vindex_system_process_id_info {
+    PVOID ProcessId;
+    vindex_unicode_string_t ImageName;
+} vindex_system_process_id_info_t;
+
+typedef vindex_ntstatus_t (WINAPI *pfn_nt_query_system_information_t)(
+    ULONG SystemInformationClass,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength
+);
+
+typedef BOOL (WINAPI *pfn_query_full_process_image_name_w_t)(
+    HANDLE hProcess,
+    DWORD dwFlags,
+    LPWSTR lpExeName,
+    PDWORD lpdwSize
+);
+
+#define VINDEX_SYS_PROCESS_ID_INFORMATION  0x58UL
+#define VINDEX_STATUS_INFO_LENGTH_MISMATCH ((vindex_ntstatus_t)0xC0000004L)
+#define VINDEX_STATUS_INVALID_CID          ((vindex_ntstatus_t)0xC000000BL)
+#define VINDEX_NT_SUCCESS(st)              ((st) >= 0)
+
+static int vindex_wcs_prefix_ieq(const WCHAR *a, const WCHAR *b, size_t n)
 {
-    TOKEN_PRIVILEGES tp;
-    TOKEN_PRIVILEGES tpPrevious;
-    LUID luid;
-    DWORD cbPrevious = sizeof(TOKEN_PRIVILEGES);
+    size_t i;
 
-    if (!LookupPrivilegeValue(NULL, SE_DEBUG_NAME, &luid)) {
-        return (0);
+    for (i = 0; i < n; i++) {
+        WCHAR ca = a[i];
+        WCHAR cb = b[i];
+
+        if (ca >= L'A' && ca <= L'Z') {
+            ca = (WCHAR)(ca + (L'a' - L'A'));
+        }
+        if (cb >= L'A' && cb <= L'Z') {
+            cb = (WCHAR)(cb + (L'a' - L'A'));
+        }
+        if (ca != cb) {
+            return 0;
+        }
     }
 
-    tp.PrivilegeCount = 1;
-    tp.Privileges[0].Luid = luid;
-    tp.Privileges[0].Attributes = 0;
+    return 1;
+}
 
-    AdjustTokenPrivileges(h, FALSE, &tp, sizeof(TOKEN_PRIVILEGES),
-                          &tpPrevious, &cbPrevious);
+static int vindex_wide_to_utf8_buf(const WCHAR *src, char *out, size_t out_len)
+{
+    int written;
 
-    if (GetLastError() != ERROR_SUCCESS) {
-        return (0);
+    if (!src || !src[0] || !out || out_len < 2 || out_len > (size_t)INT_MAX) {
+        return 0;
     }
 
-    tpPrevious.PrivilegeCount = 1;
-    tpPrevious.Privileges[0].Luid = luid;
-
-    /* If en is set to true, we enable the privilege */
-    if (en) {
-        tpPrevious.Privileges[0].Attributes |= (SE_PRIVILEGE_ENABLED);
-    } else {
-        tpPrevious.Privileges[0].Attributes ^= (SE_PRIVILEGE_ENABLED &
-                                                tpPrevious.Privileges[0].Attributes);
+    written = WideCharToMultiByte(CP_UTF8, 0, src, -1, out, (int)out_len, NULL, NULL);
+    if (written <= 0) {
+        written = WideCharToMultiByte(CP_ACP, 0, src, -1, out, (int)out_len, NULL, NULL);
+    }
+    if (written <= 0) {
+        out[0] = '\0';
+        return 0;
     }
 
-    AdjustTokenPrivileges(h, FALSE, &tpPrevious, cbPrevious, NULL, NULL);
-    if (GetLastError() != ERROR_SUCCESS) {
-        return (0);
+    out[out_len - 1] = '\0';
+    return 1;
+}
+
+static int vindex_nt_path_to_win32_utf8(const WCHAR *nt_path, size_t nt_wchars, char *out, size_t out_len)
+{
+    WCHAR drives[512];
+    DWORD dlen;
+    WCHAR best_drive[3] = { 0, 0, 0 };
+    size_t best_tlen = 0;
+
+    dlen = GetLogicalDriveStringsW((DWORD)(sizeof(drives) / sizeof(drives[0])) - 1, drives);
+    if (dlen > 0 && dlen < sizeof(drives) / sizeof(drives[0])) {
+        const WCHAR *p = drives;
+
+        while (*p) {
+            size_t entry_len = wcslen(p);
+
+            if (entry_len >= 2 && p[1] == L':') {
+                WCHAR drv[3] = { p[0], p[1], L'\0' };
+                WCHAR target[1024];
+                DWORD qlen = QueryDosDeviceW(drv, target, (DWORD)(sizeof(target) / sizeof(target[0])));
+
+                if (qlen > 0) {
+                    size_t tlen;
+
+                    target[(sizeof(target) / sizeof(target[0])) - 1] = L'\0';
+                    tlen = wcslen(target);
+                    while (tlen > 0 && target[tlen - 1] == L'\\') {
+                        tlen--;
+                    }
+
+                    if (tlen > best_tlen &&
+                        nt_wchars >= tlen &&
+                        (nt_wchars == tlen || nt_path[tlen] == L'\\') &&
+                        vindex_wcs_prefix_ieq(nt_path, target, tlen)) {
+                        best_tlen = tlen;
+                        best_drive[0] = drv[0];
+                        best_drive[1] = drv[1];
+                        best_drive[2] = L'\0';
+                    }
+                }
+            }
+
+            p += entry_len + 1;
+        }
     }
 
-    return (1);
+    if (best_tlen > 0) {
+        size_t suffix_len = nt_wchars - best_tlen;
+        WCHAR *wout = NULL;
+        int ok;
+
+        os_calloc(2 + suffix_len + 1, sizeof(WCHAR), wout);
+        wout[0] = best_drive[0];
+        wout[1] = best_drive[1];
+        if (suffix_len > 0) {
+            memcpy(wout + 2, nt_path + best_tlen, suffix_len * sizeof(WCHAR));
+        }
+        wout[2 + suffix_len] = L'\0';
+
+        ok = vindex_wide_to_utf8_buf(wout, out, out_len);
+        os_free(wout);
+        return ok;
+    }
+
+    if (nt_wchars > 12 && vindex_wcs_prefix_ieq(nt_path, L"\\Device\\Mup\\", 12)) {
+        size_t suffix_len = nt_wchars - 12;
+        WCHAR *wout = NULL;
+        int ok;
+
+        os_calloc(2 + suffix_len + 1, sizeof(WCHAR), wout);
+        wout[0] = L'\\';
+        wout[1] = L'\\';
+        memcpy(wout + 2, nt_path + 12, suffix_len * sizeof(WCHAR));
+        wout[2 + suffix_len] = L'\0';
+
+        ok = vindex_wide_to_utf8_buf(wout, out, out_len);
+        os_free(wout);
+        return ok;
+    }
+
+    return vindex_wide_to_utf8_buf(nt_path, out, out_len);
+}
+
+static int vindex_query_path_nt(DWORD pid, char *out, size_t out_len, int *handled)
+{
+    HMODULE hNtdll;
+    FARPROC proc;
+    pfn_nt_query_system_information_t pfnNtQuery = NULL;
+    vindex_system_process_id_info_t info;
+    vindex_ntstatus_t status;
+    USHORT buf_bytes = 1024;
+    WCHAR *wbuf = NULL;
+    int attempt;
+
+    *handled = 0;
+
+    hNtdll = GetModuleHandleA("ntdll.dll");
+    if (!hNtdll) {
+        return 0;
+    }
+
+    proc = GetProcAddress(hNtdll, "NtQuerySystemInformation");
+    if (!proc) {
+        return 0;
+    }
+    memcpy(&pfnNtQuery, &proc, sizeof(pfnNtQuery));
+
+    for (attempt = 0; attempt < 3; attempt++) {
+        os_free(wbuf);
+        os_calloc((size_t)(buf_bytes / sizeof(WCHAR)) + 2, sizeof(WCHAR), wbuf);
+
+        memset(&info, 0, sizeof(info));
+        info.ProcessId = (PVOID)(ULONG_PTR)pid;
+        info.ImageName.Length = 0;
+        info.ImageName.MaximumLength = buf_bytes;
+        info.ImageName.Buffer = wbuf;
+
+        status = pfnNtQuery(VINDEX_SYS_PROCESS_ID_INFORMATION,
+                            &info,
+                            (ULONG)sizeof(info),
+                            NULL);
+
+        if (VINDEX_NT_SUCCESS(status)) {
+            size_t nt_wchars = (size_t)(info.ImageName.Length / sizeof(WCHAR));
+            int ok = 0;
+
+            /* Syscall succeeded: never fall back to OpenProcess even when ImageName
+             * is empty (minimal/kernel/pico processes such as Registry or Memory Compression). */
+            *handled = 1;
+
+            if (nt_wchars > 0 && info.ImageName.Buffer != NULL) {
+                size_t cap_wchars = (size_t)(buf_bytes / sizeof(WCHAR));
+
+                if (nt_wchars > cap_wchars) {
+                    nt_wchars = cap_wchars;
+                }
+                wbuf[nt_wchars] = L'\0';
+                ok = vindex_nt_path_to_win32_utf8(wbuf, nt_wchars, out, out_len);
+            }
+
+            os_free(wbuf);
+            return ok;
+        }
+
+        if (status == VINDEX_STATUS_INVALID_CID) {
+            /* PID has already exited; do not call OpenProcess. */
+            *handled = 1;
+            os_free(wbuf);
+            return 0;
+        }
+
+        if (status == VINDEX_STATUS_INFO_LENGTH_MISMATCH) {
+            USHORT needed = info.ImageName.MaximumLength;
+
+            if (needed > buf_bytes) {
+                if (needed > 0xFFFEU) {
+                    needed = 0xFFFEU;
+                } else if ((needed & 1U) != 0U) {
+                    needed = (USHORT)(needed + 1U);
+                }
+                buf_bytes = needed;
+                continue;
+            }
+        }
+
+        /* Unsupported class (Vista / Win7 / 2008 R2) or other NT error: allow Vista+ fallback. */
+        break;
+    }
+
+    os_free(wbuf);
+    return 0;
+}
+
+int w_win32_get_process_path(DWORD pid, char *out, size_t out_len)
+{
+    HMODULE hKernel32;
+    FARPROC proc;
+    pfn_query_full_process_image_name_w_t pfnQueryFullName = NULL;
+    int handled = 0;
+
+    if (!out || out_len == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+
+    /* Quiet fast-path for kernel pseudo-PIDs (System Idle = 0, System = 4). */
+    if (pid == 0 || pid == 4) {
+        return 0;
+    }
+
+    /* Primary path (Win8 / Server 2012+): handle-free SystemProcessIdInformation (0x58). */
+    if (vindex_query_path_nt(pid, out, out_len, &handled)) {
+        return 1;
+    }
+    if (handled) {
+        return 0;
+    }
+
+    /* Secondary fallback (Vista / Server 2008 / Win7 / 2008 R2):
+     * query-only PROCESS_QUERY_LIMITED_INFORMATION (0x1000) + QueryFullProcessImageNameW. */
+    hKernel32 = GetModuleHandleA("kernel32.dll");
+    if (hKernel32) {
+        proc = GetProcAddress(hKernel32, "QueryFullProcessImageNameW");
+        if (proc) {
+            memcpy(&pfnQueryFullName, &proc, sizeof(pfnQueryFullName));
+        }
+    }
+
+    if (pfnQueryFullName) {
+        HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+
+        if (hproc) {
+            const DWORD wbuf_cap = 4096;
+            WCHAR *wbuf = NULL;
+            DWORD cch = wbuf_cap;
+            int ok = 0;
+
+            os_calloc(wbuf_cap, sizeof(WCHAR), wbuf);
+            if (pfnQueryFullName(hproc, 0, wbuf, &cch) && cch > 0 && cch < wbuf_cap) {
+                wbuf[cch] = L'\0';
+                ok = vindex_wide_to_utf8_buf(wbuf, out, out_len);
+            }
+
+            os_free(wbuf);
+            CloseHandle(hproc);
+            return ok;
+        }
+        return 0;
+    }
+
+    /* Legacy fallback (Windows XP / Server 2003 only, where neither 0x58 nor
+     * QueryFullProcessImageNameW exists). */
+    {
+        HANDLE hmod = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+
+        if (hmod != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32 m_entry;
+            int ok = 0;
+
+            m_entry.dwSize = sizeof(MODULEENTRY32);
+            if (Module32First(hmod, &m_entry) && m_entry.szExePath[0] != '\0') {
+                snprintf(out, out_len, "%s", m_entry.szExePath);
+                ok = 1;
+            }
+            CloseHandle(hmod);
+            return ok;
+        }
+    }
+
+    return 0;
 }
 
 /* Get list of win32 processes */
@@ -229,37 +514,8 @@ OSList *w_os_get_process_list()
 {
     OSList *p_list = NULL;
     HANDLE hsnap;
-    HANDLE hpriv;
     PROCESSENTRY32 p_entry;
     p_entry.dwSize = sizeof(PROCESSENTRY32);
-
-    /* Get token to enable Debug privilege */
-    if (!OpenThreadToken(GetCurrentThread(),
-                         TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, FALSE, &hpriv)) {
-        if (GetLastError() == ERROR_NO_TOKEN) {
-            if (!ImpersonateSelf(SecurityImpersonation)) {
-                mterror(ARGV0, "os_get_win32_process_list -> ImpersonateSelf");
-                return (NULL);
-            }
-
-            if (!OpenThreadToken(GetCurrentThread(),
-                                 TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                                 FALSE, &hpriv)) {
-                mterror(ARGV0, "os_get_win32_process_list -> OpenThread");
-                return (NULL) ;
-            }
-        } else {
-            mterror(ARGV0, "os_get_win32_process_list -> OpenThread");
-            return (NULL);
-        }
-    }
-
-    /* Enable debug privilege */
-    if (!w_os_win32_setdebugpriv(hpriv, 1)) {
-        mterror(ARGV0, "w_os_win32_setdebugpriv");
-        CloseHandle(hpriv);
-        return (NULL);
-    }
 
     /* Make a snapshot of every process */
     hsnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -269,7 +525,7 @@ OSList *w_os_get_process_list()
     }
 
     /* Get first and second processes -- system entries */
-    if (!Process32First(hsnap, &p_entry) && !Process32Next(hsnap, &p_entry )) {
+    if (!Process32First(hsnap, &p_entry) && !Process32Next(hsnap, &p_entry)) {
         mterror(ARGV0, "Process32First");
         CloseHandle(hsnap);
         return (NULL);
@@ -280,35 +536,23 @@ OSList *w_os_get_process_list()
     if (!p_list) {
         CloseHandle(hsnap);
         mterror(ARGV0, LIST_ERROR);
-        return (0);
+        return (NULL);
     }
 
     /* Get each process name and path */
-    while (Process32Next( hsnap, &p_entry)) {
+    while (Process32Next(hsnap, &p_entry)) {
         char *p_name;
         char *p_path;
+        char path_buf[OS_SIZE_4096 + 1];
         W_Proc_Info *p_info;
 
         /* Set process name */
         os_strdup(p_entry.szExeFile, p_name);
 
-        /* Get additional information from modules */
-        HANDLE hmod = INVALID_HANDLE_VALUE;
-        MODULEENTRY32 m_entry;
-        m_entry.dwSize = sizeof(MODULEENTRY32);
-
-        /* Snapshot of the process */
-        hmod = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, p_entry.th32ProcessID);
-
-        if (hmod == INVALID_HANDLE_VALUE) {
-            os_strdup(p_name, p_path);
-        } else if (!Module32First(hmod, &m_entry)) {
-            /* Get executable path (first entry in the module list) */
-            CloseHandle(hmod);
-            os_strdup(p_name, p_path);
+        if (w_win32_get_process_path(p_entry.th32ProcessID, path_buf, sizeof(path_buf))) {
+            os_strdup(path_buf, p_path);
         } else {
-            os_strdup(m_entry.szExePath, p_path);
-            CloseHandle(hmod);
+            os_strdup(p_name, p_path);
         }
 
         os_calloc(1, sizeof(W_Proc_Info), p_info);
@@ -316,9 +560,6 @@ OSList *w_os_get_process_list()
         p_info->p_path = p_path;
         OSList_AddData(p_list, p_info);
     }
-
-    /* Remove debug privileges */
-    w_os_win32_setdebugpriv(hpriv, 0);
 
     CloseHandle(hsnap);
     return (p_list);

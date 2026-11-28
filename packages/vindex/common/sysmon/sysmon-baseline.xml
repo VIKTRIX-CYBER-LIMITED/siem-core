@@ -2,13 +2,14 @@
 <!--
   Viktrix Sysmon baseline (schema 4.91, Sysmon 15.21). Product standard for Wazuh 4.14 Windows agents.
 
-  This endpoint installs as Sysmon64a.exe (renamed binary = service Sysmon64a).
+  Sysmon installs as a service named after its binary: Sysmon64.exe (x64) or
+  Sysmon64a.exe (ARM64 build). Run the binary of the INSTALLED service:
   Update (admin, same folder as the running exe):
-    Sysmon64a.exe -c sysmon-baseline.xml
+    <installed Sysmon binary> -c sysmon-baseline.xml
   Fresh install (only if uninstalled):
-    Sysmon64a.exe -accepteula -i sysmon-baseline.xml
-  Dump: Sysmon64a.exe -c
-  Do not use Sysmon64.exe against a Sysmon64a service: it will not replace this config.
+    <Sysmon binary> -accepteula -i sysmon-baseline.xml
+  Dump: <installed Sysmon binary> -c
+  Do not use another build's binary against a running service: it will not replace this config.
   Do not compose-recreate wazuh-manager for this. Sysmon is endpoint-side.
 
   Two layers decide what the SOC sees. Sysmon decides what the endpoint
@@ -71,7 +72,7 @@
     the writer hash. EID 10 SourceProcessGUID joins the same way.
     EID 7 is the only event with Signature/SignatureStatus. This file logs
     the main-image load of lsass, winlogon, services, csrss, Defender,
-    Sysmon64a, wazuh-agent and osqueryd (one event per process start) so
+    Sysmon64, Sysmon64a, vindex-agent, wazuh-agent and osqueryd (one event per process start) so
     their signer+hash exist, and every non-Microsoft or non-Valid load INTO
     lsass and the security tools (T1547.005 SSP/AP, T1556, T1574).
 
@@ -271,7 +272,7 @@
            - the main-image load of the protected/security processes, one
              event per process start, so Signature+Hashes exist for #573/#613
              (lsass, csrss, winlogon, services, MsMpEng, NisSrv,
-             MpDefenderCoreService, Sysmon64a, wazuh-agent, osqueryd).
+             MpDefenderCoreService, Sysmon64, Sysmon64a, vindex-agent, wazuh-agent, osqueryd).
          Do not log every Valid taskschd.dll (92154 flood; agent.conf also
          suppresses it). -->
     <RuleGroup groupRelation="or">
@@ -322,10 +323,10 @@
           <Signature condition="excludes">Microsoft</Signature>
         </Rule>
         <Rule groupRelation="and">
-          <Image name="technique_id=T1574.002,technique_name=DLL Side-Loading into system or security process" condition="contains any">\winlogon.exe;\services.exe;\spoolsv.exe;\svchost.exe;\MsMpEng.exe;\NisSrv.exe;\MpDefenderCoreService.exe;\Sysmon64a.exe;\wazuh-agent.exe;\osqueryd.exe</Image>
+          <Image name="technique_id=T1574.002,technique_name=DLL Side-Loading into system or security process" condition="contains any">\winlogon.exe;\services.exe;\spoolsv.exe;\svchost.exe;\MsMpEng.exe;\NisSrv.exe;\MpDefenderCoreService.exe;\Sysmon64a.exe;\Sysmon64.exe;\vindex-agent.exe;\wazuh-agent.exe;\osqueryd.exe</Image>
           <SignatureStatus condition="is not">Valid</SignatureStatus>
         </Rule>
-        <ImageLoaded name="technique_id=T1036,technique_name=Image identity of protected and security processes" condition="contains any">\lsass.exe;\csrss.exe;\winlogon.exe;\services.exe;\MsMpEng.exe;\NisSrv.exe;\MpDefenderCoreService.exe;\Sysmon64a.exe;\wazuh-agent.exe;\osqueryd.exe</ImageLoaded>
+        <ImageLoaded name="technique_id=T1036,technique_name=Image identity of protected and security processes" condition="contains any">\lsass.exe;\csrss.exe;\winlogon.exe;\services.exe;\MsMpEng.exe;\NisSrv.exe;\MpDefenderCoreService.exe;\Sysmon64a.exe;\Sysmon64.exe;\vindex-agent.exe;\wazuh-agent.exe;\osqueryd.exe</ImageLoaded>
       </ImageLoad>
     </RuleGroup>
 
