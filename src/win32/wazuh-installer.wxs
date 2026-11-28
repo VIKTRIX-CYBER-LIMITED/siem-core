@@ -141,11 +141,12 @@
         <!-- Explicitly stopping and deleting the OSSEC service to install new Vindex service -->
         <CustomAction Id="StopOssecService" Directory="APPLICATIONFOLDER" ExeCommand="NET STOP OssecSvc" Execute="deferred" Impersonate="no" Return="ignore" />
         <CustomAction Id="DeleteOssecService" Directory="APPLICATIONFOLDER" ExeCommand="SC DELETE OssecSvc" Execute="deferred" Impersonate="no" Return="ignore" />
-        <CustomAction Id="StartVindexSvc" BinaryKey="InstallerScripts" VBScriptCall="StartVindexSvc" Return="check" Execute="immediate" Impersonate="no"/>
+        <!-- Commit, not immediate: runs elevated even under UAC interactive upgrades, and after config/file installation commits. -->
+        <CustomAction Id="StartVindexSvc" BinaryKey="InstallerScripts" VBScriptCall="StartVindexSvc" Return="ignore" Execute="commit" Impersonate="no"/>
         <!-- Commit, not immediate: it runs elevated even when msiexec was not, and after CustomAction_InstallerScripts has written ossec.conf. -->
         <CustomAction Id="StartVindexSvcFirstInstall" BinaryKey="InstallerScripts" VBScriptCall="StartVindexSvc" Return="ignore" Execute="commit" Impersonate="no"/>
 
-        <!-- Close the Vindex agent GUI before InstallValidate (immediate so it prevents FilesInUse prompts/reboots) and again elevated before RemoveFiles -->
+        <!-- Close the Vindex agent GUI before InstallValidate (immediate) and again elevated before RemoveExistingProducts -->
         <CustomAction Id="CloseGUI" BinaryKey="InstallerScripts" VBScriptCall="KillGUITask" Return="ignore" Execute="immediate"/>
         <CustomAction Id="CloseGUIDeferred" BinaryKey="InstallerScripts" VBScriptCall="KillGUITask" Return="ignore" Execute="deferred" Impersonate="no"/>
 
@@ -161,7 +162,8 @@
         <CustomAction Id="VindexRemove32Cmd" Property="VindexRemove32" Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode uninstall -InstallDir &quot;[APPLICATIONFOLDER].&quot;" />
         <CustomAction Id="VindexRemove32" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
 
-        <CustomAction Id="CreateDumpRegistryKey" BinaryKey="InstallerScripts" VBScriptCall="CreateDumpRegistryKey" Return="check" Execute="deferred" Impersonate="yes" />
+        <CustomAction Id="CreateDumpRegistryKey" BinaryKey="InstallerScripts" VBScriptCall="CreateDumpRegistryKey" Return="check" Execute="deferred" Impersonate="no" />
+        <CustomAction Id="RemoveDumpRegistryKey" BinaryKey="InstallerScripts" VBScriptCall="RemoveDumpRegistryKey" Return="ignore" Execute="deferred" Impersonate="no" />
         <UI>
             <UIRef Id="VindexUI" />
             <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchUI">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
@@ -187,9 +189,9 @@
             <Custom Action="SetOSVersion11" Before="SetCustomActionDataValue">BUILDVERSION = "14393" AND MsiNTProductType &gt; 1</Custom>
             <Custom Action="SetOSVersion12" Before="SetCustomActionDataValue">BUILDVERSION = "17763" AND MsiNTProductType &gt; 1</Custom>
 
-            <!-- Close the GUI before InstallValidate so win32ui.exe never triggers FilesInUse or a reboot -->
+            <!-- Close the GUI before InstallValidate (immediate) and elevated before RemoveExistingProducts so win32ui.exe never triggers FilesInUse or a reboot -->
             <Custom Action="CloseGUI" Before="InstallValidate"></Custom>
-            <Custom Action="CloseGUIDeferred" Before="RemoveFiles"></Custom>
+            <Custom Action="CloseGUIDeferred" Before="RemoveExistingProducts"></Custom>
 
             <!-- Set deployment values -->
             <Custom Action="SetWazuhManager" Before="SetCustomActionDataValue">ADDRESS &lt;&gt; "" AND VINDEX_MANAGER = ""</Custom>
@@ -219,8 +221,8 @@
             <Custom Action="SetCustomActionDataForSetWazuhPermissions" After="InstallInitialize">(WIX_UPGRADE_DETECTED) OR (PATCH)</Custom>
             <Custom Action="SetWazuhPermissions" After="SetCustomActionDataForSetWazuhPermissions">(WIX_UPGRADE_DETECTED) OR (PATCH)</Custom>
 
-            <!-- Start services if necessary -->
-            <Custom Action="StartVindexSvc" After="InstallFinalize">((WIX_UPGRADE_DETECTED) OR (PATCH)) AND ((OSSECRUNNING = "Running") OR (WAZUHRUNNING = "Running") OR (VINDEXRUNNING = "Running"))</Custom>
+            <!-- Start services if necessary (commit phase so it runs elevated under UAC interactive upgrades) -->
+            <Custom Action="StartVindexSvc" Before="InstallFinalize">((WIX_UPGRADE_DETECTED) OR (PATCH)) AND ((OSSECRUNNING = "Running") OR (WAZUHRUNNING = "Running") OR (VINDEXRUNNING = "Running"))</Custom>
 
             <!-- Vindex: a fresh install with a manager (VINDEX_MANAGER, ADDRESS or a valid INSTALL_CODE) starts the agent; without one it stays stopped. -->
             <Custom Action="StartVindexSvcFirstInstall" Before="InstallFinalize">(NOT WIX_UPGRADE_DETECTED) AND (NOT PATCH) AND (NOT Installed) AND (VINDEX_MANAGER &lt;&gt; "")</Custom>
@@ -243,7 +245,8 @@
             <Custom Action="VindexRemove32Cmd" Before="VindexRemove32">NOT VersionNT64 AND (REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
             <Custom Action="VindexRemove32" Before="RemoveFiles">NOT VersionNT64 AND (REMOVE~="ALL") AND NOT UPGRADINGPRODUCTCODE</Custom>
 
-            <Custom Action="CreateDumpRegistryKey" Before="InstallFinalize">GENERATE_DUMP = "1" AND DEFAULT_GENERATE_DUMP = "1"</Custom>
+            <Custom Action="CreateDumpRegistryKey" Before="InstallFinalize">GENERATE_DUMP = "1" AND DEFAULT_GENERATE_DUMP = "1" AND NOT (REMOVE~="ALL")</Custom>
+            <Custom Action="RemoveDumpRegistryKey" Before="InstallFinalize">(NOT UPGRADINGPRODUCTCODE) AND (REMOVE="ALL")</Custom>
         </InstallExecuteSequence>
 
         <Directory Id="TARGETDIR" Name="SourceDir">
@@ -319,7 +322,8 @@
                     </Component>
                     <Component Id="MIGRATE_LEGACY_WAZUH_SVC" Guid="ACB581A6-7E53-5EE6-98EB-2D1F62FEB447" KeyPath="yes">
                         <CreateFolder />
-                        <ServiceControl Id="StopRemoveLegacyWazuhSvc" Name="WazuhSvc" Stop="both" Remove="both" Wait="yes" />
+                        <ServiceControl Id="StopRemoveLegacyWazuhSvc" Name="WazuhSvc" Stop="install" Remove="install" Wait="yes" />
+                        <Condition>WAZUHINSTALLED AND NOT WIX_UPGRADE_DETECTED AND NOT UPGRADINGPRODUCTCODE</Condition>
                     </Component>
                     <Component Id="VISTA_SEC.TXT" DiskId="1" Guid="20EF5801-369B-4EC2-87A2-59DCE56308D9">
                         <File Id="VISTA_SEC.TXT" Name="vista_sec.txt" Source="vista_sec.txt" />

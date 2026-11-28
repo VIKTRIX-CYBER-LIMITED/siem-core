@@ -110,6 +110,10 @@ def parse_pe_metadata(path: Path) -> dict:
     else:
         raise ValueError(f"{path}: unknown PE Optional Header magic 0x{magic:x}")
 
+    export_rva, export_size = (0, 0)
+    if num_rva > 0 and dd_off + 8 <= opt_off + opt_size:
+        export_rva, export_size = struct.unpack_from("<II", data, dd_off)
+
     sec_rva, sec_size = (0, 0)
     if num_rva > 4 and dd_off + 5 * 8 <= opt_off + opt_size:
         sec_rva, sec_size = struct.unpack_from("<II", data, dd_off + 4 * 8)
@@ -132,6 +136,11 @@ def parse_pe_metadata(path: Path) -> dict:
         if rsrc_rva and vrva <= rsrc_rva < vrva + span:
             rsrc_file_off = raw_ptr + (rsrc_rva - vrva)
 
+    non_debug_sections = [
+        s for s in section_names
+        if not s.startswith(".debug") and not re.fullmatch(r"/\d+", s)
+    ]
+
     resource_types: list[str] = []
     if rsrc_file_off is not None and rsrc_file_off + 16 <= len(data):
         _, _, _, _, num_named, num_id = struct.unpack_from("<IIHHHH", data, rsrc_file_off)
@@ -152,11 +161,14 @@ def parse_pe_metadata(path: Path) -> dict:
         "dll_characteristics_hex": f"0x{dll_chars:04x}",
         "dynamic_base": bool(dll_chars & 0x0040),
         "nx_compat": bool(dll_chars & 0x0100),
+        "export_rva": export_rva,
+        "export_size": export_size,
         "authenticode_present": bool(sec_rva and sec_size),
         "authenticode_size": sec_size,
         "rsrc_size": rsrc_size,
         "resource_types": sorted(set(resource_types)),
         "sections": section_names,
+        "non_debug_sections": non_debug_sections,
     }
 
 
@@ -242,6 +254,13 @@ def cmd_pe_verify_post_strip(args: argparse.Namespace) -> int:
             )
         if before["rsrc_size"] > 0 and after["rsrc_size"] == 0:
             failures.append(f"{rel}: .rsrc section lost during strip")
+        if after["export_size"] != before["export_size"]:
+            failures.append(
+                f"{rel}: PE Export Directory size changed: {before['export_size']} -> {after['export_size']}"
+            )
+        missing_sections = set(before["non_debug_sections"]) - set(after["sections"])
+        if missing_sections:
+            failures.append(f"{rel}: non-debug PE sections lost during strip: {sorted(missing_sections)}")
         required_res = MUST_HAVE_RESOURCES.get(rel, set())
         missing_res = required_res - set(after["resource_types"])
         if missing_res:
@@ -311,7 +330,7 @@ def export_msi_table(msi_path: str, table: str) -> tuple[list[str], list[list[st
     proc = subprocess.run(["msiinfo", "export", msi_path, table], capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"msiinfo export {table} failed: {proc.stderr.strip()}")
-    rows = list(csv.reader(proc.stdout.splitlines(), delimiter="\t"))
+    rows = list(csv.reader(proc.stdout.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE))
     if len(rows) < 3:
         return [], []
     return rows[0], rows[3:]
@@ -386,7 +405,8 @@ def cmd_verify_msi_tables(args: argparse.Namespace) -> int:
         if "wazuhsvc" in joined or "wazuh-agent.exe" in joined:
             failures.append(f"Shortcut table leak: {r!r}")
 
-    # 6. InstallExecuteSequence checks: CloseGUI < InstallValidate, StartVindexSvc present, zero StartWazuhSvc
+    # 6. InstallExecuteSequence checks: CloseGUI < InstallValidate, CloseGUIDeferred < RemoveExistingProducts,
+    #    CheckSvcRunning < AppSearch, StartVindexSvc < InstallFinalize, zero StartWazuhSvc
     seq_cols, seq_rows = export_msi_table(msi, "InstallExecuteSequence")
     seq_map: dict[str, int] = {}
     for r in seq_rows:
@@ -396,13 +416,36 @@ def cmd_verify_msi_tables(args: argparse.Namespace) -> int:
             seq_map[act] = int(seq_val)
         if "startwazuhsvc" in act.lower():
             failures.append(f"InstallExecuteSequence still references legacy {act!r}")
-    for req_act in ("CloseGUI", "InstallValidate", "CheckSvcRunning", "AppSearch", "StartVindexSvc", "StartVindexSvcFirstInstall"):
+    for req_act in (
+        "CloseGUI",
+        "CloseGUIDeferred",
+        "InstallValidate",
+        "RemoveExistingProducts",
+        "InstallFinalize",
+        "CheckSvcRunning",
+        "AppSearch",
+        "StartVindexSvc",
+        "StartVindexSvcFirstInstall",
+        "RemoveDumpRegistryKey",
+    ):
         if req_act not in seq_map:
             failures.append(f"InstallExecuteSequence missing required action {req_act!r}")
     if "CloseGUI" in seq_map and "InstallValidate" in seq_map:
         if seq_map["CloseGUI"] >= seq_map["InstallValidate"]:
             failures.append(
                 f"CloseGUI (seq {seq_map['CloseGUI']}) must run before InstallValidate (seq {seq_map['InstallValidate']})"
+            )
+    if "CloseGUIDeferred" in seq_map and "RemoveExistingProducts" in seq_map:
+        if seq_map["CloseGUIDeferred"] >= seq_map["RemoveExistingProducts"]:
+            failures.append(
+                f"CloseGUIDeferred (seq {seq_map['CloseGUIDeferred']}) must run before "
+                f"RemoveExistingProducts (seq {seq_map['RemoveExistingProducts']})"
+            )
+    if "StartVindexSvc" in seq_map and "InstallFinalize" in seq_map:
+        if seq_map["StartVindexSvc"] >= seq_map["InstallFinalize"]:
+            failures.append(
+                f"StartVindexSvc (seq {seq_map['StartVindexSvc']}) must run as commit Before InstallFinalize "
+                f"(seq {seq_map['InstallFinalize']})"
             )
     if "CheckSvcRunning" in seq_map and "AppSearch" in seq_map:
         if seq_map["CheckSvcRunning"] >= seq_map["AppSearch"]:
@@ -424,14 +467,18 @@ def cmd_verify_msi_tables(args: argparse.Namespace) -> int:
 
 def msi_has_digital_signature(msi_path: Path) -> bool:
     """Detect Authenticode \\x05DigitalSignature stream inside an MSI (OLE compound file)."""
+    if shutil.which("osslsigncode"):
+        proc = subprocess.run(["osslsigncode", "verify", "-in", str(msi_path)], capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            return True
     if shutil.which("msiinfo"):
         proc = subprocess.run(["msiinfo", "streams", str(msi_path)], capture_output=True, text=True, check=False)
         if proc.returncode == 0:
             for line in proc.stdout.splitlines():
                 if "DigitalSignature" in line:
                     return True
-            return False
-    # Fallback without msitools: OLE directory entry names are UTF-16LE.
+    # Always run UTF-16LE OLE directory entry check as fallback (msiinfo streams reads _Streams
+    # and may omit \\x05DigitalSignature on some msitools versions).
     needle = "\x05DigitalSignature".encode("utf-16le")
     with msi_path.open("rb") as fh:
         data = fh.read()
@@ -493,11 +540,64 @@ def cmd_check_signatures(args: argparse.Namespace) -> int:
     return 0
 
 
+def _index_shipped_entries(src_root: Path, debug_manifest: dict) -> tuple[dict, int]:
+    """Recompute final post-signing SHA-256 on every PE in src_root and index debug_file by shipped_sha256."""
+    by_shipped: dict[str, object] = {}
+    total_shipped = 0
+
+    def iter_entries():
+        for v in debug_manifest["by_stripped_sha256"].values():
+            if isinstance(v, list):
+                yield from v
+            else:
+                yield v
+
+    for entry in iter_entries():
+        p = src_root / entry["relpath"]
+        if not p.is_file():
+            sys.exit(f"error: shipped PE missing when indexing post-signing SHA-256: {p}")
+        shipped_sha = sha256_file(p)
+        shipped_sz = p.stat().st_size
+        meta = parse_pe_metadata(p)
+        total_shipped += shipped_sz
+        enriched = dict(entry)
+        enriched["shipped_sha256"] = shipped_sha
+        enriched["shipped_size"] = shipped_sz
+        enriched["authenticode_present"] = bool(meta["authenticode_present"])
+        if shipped_sha in by_shipped:
+            existing = by_shipped[shipped_sha]
+            if isinstance(existing, list):
+                existing.append(enriched)
+            else:
+                by_shipped[shipped_sha] = [existing, enriched]
+        else:
+            by_shipped[shipped_sha] = enriched
+
+    return by_shipped, total_shipped
+
+
+def cmd_pe_index_shipped(args: argparse.Namespace) -> int:
+    src_root = Path(args.src_root).resolve()
+    manifest_path = Path(args.debug_manifest)
+    debug_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    by_shipped, total_shipped = _index_shipped_entries(src_root, debug_manifest)
+    debug_manifest["total_shipped_bytes"] = total_shipped
+    debug_manifest["by_shipped_sha256"] = by_shipped
+    manifest_path.write_text(json.dumps(debug_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"pe-index-shipped: indexed {len(by_shipped)} final PE SHA-256 keys ({total_shipped:,} bytes)")
+    return 0
+
+
 def cmd_emit_manifest(args: argparse.Namespace) -> int:
     msi_path = Path(args.msi_path).resolve()
     debug_tar = Path(args.debug_tar).resolve()
     debug_manifest = json.loads(Path(args.debug_manifest).read_text(encoding="utf-8"))
     sig_info = json.loads(Path(args.sig_json).read_text(encoding="utf-8"))
+
+    by_shipped = debug_manifest.get("by_shipped_sha256")
+    total_shipped = debug_manifest.get("total_shipped_bytes", debug_manifest["total_stripped_bytes"])
+    if args.src_root:
+        by_shipped, total_shipped = _index_shipped_entries(Path(args.src_root).resolve(), debug_manifest)
 
     manifest = {
         "schema": "vindex-windows-release-manifest/1",
@@ -527,6 +627,8 @@ def cmd_emit_manifest(args: argparse.Namespace) -> int:
         "pe_payload": {
             "total_unstripped_bytes": debug_manifest["total_unstripped_bytes"],
             "total_stripped_bytes": debug_manifest["total_stripped_bytes"],
+            "total_shipped_bytes": total_shipped,
+            "by_shipped_sha256": by_shipped or debug_manifest["by_stripped_sha256"],
             "by_stripped_sha256": debug_manifest["by_stripped_sha256"],
         },
     }
@@ -552,6 +654,11 @@ def main() -> int:
     p_post.add_argument("debug_manifest")
     p_post.set_defaults(func=cmd_pe_verify_post_strip)
 
+    p_idx = sub.add_parser("pe-index-shipped")
+    p_idx.add_argument("src_root")
+    p_idx.add_argument("debug_manifest")
+    p_idx.set_defaults(func=cmd_pe_index_shipped)
+
     p_msi = sub.add_parser("verify-msi-tables")
     p_msi.add_argument("msi_path")
     p_msi.add_argument("expected_version")
@@ -573,6 +680,7 @@ def main() -> int:
     p_man.add_argument("version")
     p_man.add_argument("revision")
     p_man.add_argument("out_manifest")
+    p_man.add_argument("--src-root", default="")
     p_man.set_defaults(func=cmd_emit_manifest)
 
     args = parser.parse_args()

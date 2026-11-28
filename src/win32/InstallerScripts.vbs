@@ -570,3 +570,28 @@ Public Function CreateDumpRegistryKey()
 
     CreateDumpRegistryKey = 0
 End Function
+
+Public Function RemoveDumpRegistryKey()
+    On Error Resume Next
+    Dim strKeyPath, oReg
+    Dim objCtx, objLocator, objServices
+    Const HKEY_LOCAL_MACHINE = &H80000002
+
+    Set objCtx = CreateObject("WbemScripting.SWbemNamedValueSet")
+    objCtx.Add "__ProviderArchitecture", 64
+    objCtx.Add "__RequiredArchitecture", True
+
+    Set objLocator = CreateObject("WbemScripting.SWbemLocator")
+    Set objServices = objLocator.ConnectServer(".", "root\default", "", "", , , , objCtx)
+    Set oReg = objServices.Get("StdRegProv")
+
+    strKeyPath = "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\vindex-agent.exe"
+    oReg.DeleteKey HKEY_LOCAL_MACHINE, strKeyPath
+
+    Set objCtx = Nothing
+    Set objLocator = Nothing
+    Set objServices = Nothing
+    Set oReg = Nothing
+
+    RemoveDumpRegistryKey = 0
+End Function

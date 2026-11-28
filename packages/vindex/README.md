@@ -50,14 +50,25 @@ VINDEX_DOWNLOAD_BASE=https://<bucket-host>/agent/4.14.9-1 packages/vindex/linux/
 packages/vindex/macos/build-macos-pkg.sh <upstream> ~/build/dist
 ```
 
-- **Windows:** cross-compiles the agent from this tree (upstream mingw builder), archives
-  unstripped debug symbols indexed by stripped SHA-256 (`vindex-agent-4.14.9-2-win-debug-symbols.tar.xz`),
-  strips compiled PEs with `i686-w64-mingw32-strip --strip-unneeded` (shrinking the MSI from ~38 MB to
-  ~6–8 MB while verifying `DllCharacteristics` and `.rsrc` integrity), optionally runs external host
-  Authenticode signing hooks outside Docker/Wine, then links the MSI with WiX 3.14 under Wine
-  (`windows/msi-builder`, `embed_cab.py`) and enforces the MSI table leak/sequence gate. Close
-  `services.msc` before upgrading or rolling back between `-1` (`WazuhSvc`) and `-2` (`VindexSvc`)
-  to avoid Windows SCM `ERROR_SERVICE_MARKED_FOR_DELETE` (1072) handle locks.
+- **Windows:** cross-compiles the agent from this tree (upstream mingw builder), stages unstripped
+  debug symbols, strips compiled PEs with `i686-w64-mingw32-strip --strip-unneeded` (shrinking the
+  MSI from ~38 MB to ~6–8 MB while verifying `DllCharacteristics`, non-debug sections, Export
+  Directory, and `.rsrc` integrity), optionally runs external host Authenticode signing hooks outside
+  Docker/Wine, packs `vindex-agent-4.14.9-2-win-debug-symbols.tar.xz` indexed by both stripped and
+  final post-signing `shipped_sha256`, then links the MSI with WiX 3.14 under Wine
+  (`windows/msi-builder`, `embed_cab.py`) and enforces the MSI table leak/sequence gate.
+  - **Upgrade & rollback notes:** Close `services.msc` before upgrading or rolling back between `-1`
+    (`WazuhSvc`) and `-2` (`VindexSvc`) to avoid SCM `ERROR_SERVICE_MARKED_FOR_DELETE` (1072) handle
+    locks. Because the already-shipped `-1` MSI's `CheckSvcRunning` only queries `OssecSvc` and
+    `WazuhSvc` (not `VindexSvc`), an emergency MSI rollback `-2 -> -1` installs `WazuhSvc` stopped
+    and must start it explicitly: `msiexec /i vindex-agent-4.14.9-1.msi /qn && sc start WazuhSvc`.
+  - **Process enumeration notes (`CASE-12`):** `rootcheck` and `SCA` resolve process paths via
+    handle-free `NtQuerySystemInformation(0x58)` (logging once to `ossec.log` if an environment ever
+    falls back to `OpenProcess(0x1000)`). Expect a one-off SCA/rootcheck baseline delta on first scan
+    after upgrading from `-1` because 64-bit processes now resolve full paths rather than falling back
+    to bare executable names. `syscollector` (`sysInfoWin.cpp`) retains its separate
+    `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ` open (tracked as a follow-up slice; not a `CASE-12`
+    `92900`/`92910`/`92920` trigger).
 - **Linux:** repackages the official packages as `vindex-agent` and writes `install.sh` with
   this build's checksums pinned.
 - **macOS:** wraps the official signed component in a Vindex product archive and adds

@@ -89,10 +89,8 @@ else
     docker run --rm --entrypoint /bin/bash -v "$SRC:/src" -v "$WORK:/work:ro" -w /src compile_windows_agent:latest -c "$STRIP_CMD"
 fi
 
-# 5. Verify DllCharacteristics (ASLR/DEP) & PE resources survived strip, and emit split debug archive.
+# 5. Verify DllCharacteristics (ASLR/DEP), non-debug sections, Export Directory & PE resources survived strip.
 python3 "$VERIFY_PY" pe-verify-post-strip "$SRC" "$WORK/pe-pre-strip.json" "$WORK/debug-stage" "$WORK/debug-stage/debug-manifest.json"
-tar -C "$WORK/debug-stage" -cJf "$OUT/$DEBUG_TAR" .
-echo "archived split debug symbols -> $OUT/$DEBUG_TAR ($(stat -c%s "$OUT/$DEBUG_TAR") bytes)"
 
 # 6. Optional Authenticode signing of PEs + .ps1 OUTSIDE Docker/Wine (NEVER pass certs into containers).
 if [[ -n "${VINDEX_SIGN_PE_HOOK:-}" ]]; then
@@ -117,6 +115,12 @@ elif [[ -n "${VINDEX_SIGN_CERT:-}" ]]; then
 else
     echo "NOTE: no host signing hook/cert configured (VINDEX_SIGN_PE_HOOK / VINDEX_SIGN_CERT unset); building UNSIGNED test artifacts"
 fi
+
+# 6b. Record final post-signing shipped_sha256 in debug-manifest.json and pack split debug archive
+#     so crash/CallTrace triage maps both stripped and Authenticode-signed PEs back to unstripped symbols.
+python3 "$VERIFY_PY" pe-index-shipped "$SRC" "$WORK/debug-stage/debug-manifest.json"
+tar -C "$WORK/debug-stage" -cJf "$OUT/$DEBUG_TAR" .
+echo "archived split debug symbols -> $OUT/$DEBUG_TAR ($(stat -c%s "$OUT/$DEBUG_TAR") bytes)"
 
 # 7. Link MSI + CAB inside vindex-msi-builder:wix314 and run MSI table leak/sequence gate.
 docker build -q -t vindex-msi-builder:wix314 "$HERE/msi-builder" >/dev/null
@@ -160,6 +164,7 @@ python3 "$VERIFY_PY" emit-manifest \
     "$GIT_COMMIT" \
     "$VERSION" \
     "$REVISION" \
-    "$OUT/$MANIFEST"
+    "$OUT/$MANIFEST" \
+    --src-root "$SRC"
 
 echo "built $OUT/$MSI ($(stat -c%s "$OUT/$MSI") bytes)"

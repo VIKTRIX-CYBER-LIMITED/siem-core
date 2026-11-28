@@ -340,18 +340,23 @@ static int vindex_nt_path_to_win32_utf8(const WCHAR *nt_path, size_t nt_wchars, 
     return vindex_wide_to_utf8_buf(nt_path, out, out_len);
 }
 
-static int vindex_query_path_nt(DWORD pid, char *out, size_t out_len, int *handled)
+static volatile LONG vindex_nt_fallback_logged = 0;
+
+static int vindex_query_path_nt(DWORD pid, char *out, size_t out_len, int *handled, vindex_ntstatus_t *last_status)
 {
     HMODULE hNtdll;
     FARPROC proc;
     pfn_nt_query_system_information_t pfnNtQuery = NULL;
     vindex_system_process_id_info_t info;
-    vindex_ntstatus_t status;
+    vindex_ntstatus_t status = (vindex_ntstatus_t)0xC0000001L;
     USHORT buf_bytes = 1024;
     WCHAR *wbuf = NULL;
     int attempt;
 
     *handled = 0;
+    if (last_status) {
+        *last_status = status;
+    }
 
     hNtdll = GetModuleHandleA("ntdll.dll");
     if (!hNtdll) {
@@ -378,6 +383,9 @@ static int vindex_query_path_nt(DWORD pid, char *out, size_t out_len, int *handl
                             &info,
                             (ULONG)sizeof(info),
                             NULL);
+        if (last_status) {
+            *last_status = status;
+        }
 
         if (VINDEX_NT_SUCCESS(status)) {
             size_t nt_wchars = (size_t)(info.ImageName.Length / sizeof(WCHAR));
@@ -422,7 +430,8 @@ static int vindex_query_path_nt(DWORD pid, char *out, size_t out_len, int *handl
             }
         }
 
-        /* Unsupported class (Vista / Win7 / 2008 R2) or other NT error: allow Vista+ fallback. */
+        /* Syscall unsupported/unthunked (e.g. older Windows or non-thunked WOW64) or NT error:
+         * leave *handled = 0 so the Vista+ QueryFullProcessImageNameW fallback runs. */
         break;
     }
 
@@ -435,6 +444,7 @@ int w_win32_get_process_path(DWORD pid, char *out, size_t out_len)
     HMODULE hKernel32;
     FARPROC proc;
     pfn_query_full_process_image_name_w_t pfnQueryFullName = NULL;
+    vindex_ntstatus_t nt_status = 0;
     int handled = 0;
 
     if (!out || out_len == 0) {
@@ -447,15 +457,25 @@ int w_win32_get_process_path(DWORD pid, char *out, size_t out_len)
         return 0;
     }
 
-    /* Primary path (Win8 / Server 2012+): handle-free SystemProcessIdInformation (0x58). */
-    if (vindex_query_path_nt(pid, out, out_len, &handled)) {
+    /* Primary path (Vista+ / Server 2008+ / Win10/11/2016+): handle-free
+     * NtQuerySystemInformation(SystemProcessIdInformation = 0x58). */
+    if (vindex_query_path_nt(pid, out, out_len, &handled, &nt_status)) {
         return 1;
     }
     if (handled) {
         return 0;
     }
 
-    /* Secondary fallback (Vista / Server 2008 / Win7 / 2008 R2):
+    /* Emit a single diagnostic entry if handle-free class 0x58 ever falls back
+     * (so Test D / ossec.log immediately surfaces any unthunked WOW64 build). */
+    if (InterlockedCompareExchange(&vindex_nt_fallback_logged, 1, 0) == 0) {
+        mtinfo(ARGV0,
+               "w_win32_get_process_path: NtQuerySystemInformation(0x58) returned 0x%08lx; "
+               "falling back to OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + QueryFullProcessImageNameW.",
+               (unsigned long)nt_status);
+    }
+
+    /* Secondary fallback (Vista+):
      * query-only PROCESS_QUERY_LIMITED_INFORMATION (0x1000) + QueryFullProcessImageNameW. */
     hKernel32 = GetModuleHandleA("kernel32.dll");
     if (hKernel32) {
