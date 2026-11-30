@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
-    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9.2" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
+    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9.3" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
         <Package Description="Vindex Agent connects this device to the Vindex security console: log analysis, file integrity monitoring, intrusion detection, Sysmon telemetry and policy monitoring. Based on the Wazuh agent (GPLv2)." Comments="vindex-agent" InstallerVersion="200" Compressed="yes" />
         <Media Id="1" Cabinet="simple.cab" EmbedCab="yes" CompressionLevel="high" />
 
@@ -146,9 +146,10 @@
         <!-- Commit, not immediate: it runs elevated even when msiexec was not, and after CustomAction_InstallerScripts has written ossec.conf. -->
         <CustomAction Id="StartVindexSvcFirstInstall" BinaryKey="InstallerScripts" VBScriptCall="StartVindexSvc" Return="ignore" Execute="commit" Impersonate="no"/>
 
-        <!-- Close the Vindex agent GUI before InstallValidate (immediate) and again elevated before RemoveExistingProducts -->
+        <!-- Close the Vindex agent GUI before InstallValidate (immediate). Do NOT add a deferred close before
+             RemoveExistingProducts: MajorUpgrade Schedule="afterInstallInitialize" requires RemoveExistingProducts
+             IMMEDIATELY after InstallInitialize, and any action between them fails every install with error 2613. -->
         <CustomAction Id="CloseGUI" BinaryKey="InstallerScripts" VBScriptCall="KillGUITask" Return="ignore" Execute="immediate"/>
-        <CustomAction Id="CloseGUIDeferred" BinaryKey="InstallerScripts" VBScriptCall="KillGUITask" Return="ignore" Execute="deferred" Impersonate="no"/>
 
         <!-- Vindex custom actions. WixQuietExec runs PowerShell without a console window; its output goes to the MSI log. -->
         <CustomAction Id="SetVindexInExecute" Property="VINDEX_IN_EXECUTE" Value="1" />
@@ -189,9 +190,8 @@
             <Custom Action="SetOSVersion11" Before="SetCustomActionDataValue">BUILDVERSION = "14393" AND MsiNTProductType &gt; 1</Custom>
             <Custom Action="SetOSVersion12" Before="SetCustomActionDataValue">BUILDVERSION = "17763" AND MsiNTProductType &gt; 1</Custom>
 
-            <!-- Close the GUI before InstallValidate (immediate) and elevated before RemoveExistingProducts so win32ui.exe never triggers FilesInUse or a reboot -->
+            <!-- Close the GUI before InstallValidate (immediate) so win32ui.exe never triggers FilesInUse or a reboot -->
             <Custom Action="CloseGUI" Before="InstallValidate"></Custom>
-            <Custom Action="CloseGUIDeferred" Before="RemoveExistingProducts"></Custom>
 
             <!-- Set deployment values -->
             <Custom Action="SetWazuhManager" Before="SetCustomActionDataValue">ADDRESS &lt;&gt; "" AND VINDEX_MANAGER = ""</Custom>

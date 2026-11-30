@@ -12,7 +12,7 @@ next branch is cut when the manager is upgraded.
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| Package | `vindex-agent-4.14.9-2.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
+| Package | `vindex-agent-4.14.9-3.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
 | Enrolment | `INSTALL_CODE=` or install-code page | `install.sh --code` or `vindex-agent enrol` | `vindex-agent enrol` |
 | Telemetry extras | Sysmon with `sysmon-baseline.xml` | auditd + `50-soc-audit.rules`, audit.log collected | none (unified logs from the agent) |
 | SOC response scripts | `soc-block-ip*`, `soc-hash-file`, `soc-investigate-ip` | `soc-block-ip` | none |
@@ -54,7 +54,7 @@ packages/vindex/macos/build-macos-pkg.sh <upstream> ~/build/dist
   debug symbols, strips compiled PEs with `i686-w64-mingw32-strip --strip-unneeded` (shrinking the
   MSI from ~38 MB to ~6–8 MB while verifying `DllCharacteristics`, non-debug sections, Export
   Directory, and `.rsrc` integrity), optionally runs external host Authenticode signing hooks outside
-  Docker/Wine, packs `vindex-agent-4.14.9-2-win-debug-symbols.tar.xz` indexed by both stripped and
+  Docker/Wine, packs `vindex-agent-4.14.9-3-win-debug-symbols.tar.xz` indexed by both stripped and
   final post-signing `shipped_sha256`, then links the MSI with WiX 3.14 under Wine
   (`windows/msi-builder`, `embed_cab.py`) and enforces the MSI table leak/sequence gate.
   - **Upgrade & rollback notes:** Close `services.msc` before upgrading or rolling back between `-1`

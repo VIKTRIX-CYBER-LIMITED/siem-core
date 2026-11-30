@@ -405,7 +405,7 @@ def cmd_verify_msi_tables(args: argparse.Namespace) -> int:
         if "wazuhsvc" in joined or "wazuh-agent.exe" in joined:
             failures.append(f"Shortcut table leak: {r!r}")
 
-    # 6. InstallExecuteSequence checks: CloseGUI < InstallValidate, CloseGUIDeferred < RemoveExistingProducts,
+    # 6. InstallExecuteSequence checks: CloseGUI < InstallValidate, RemoveExistingProducts in a Windows-legal slot (error 2613),
     #    CheckSvcRunning < AppSearch, StartVindexSvc < InstallFinalize, zero StartWazuhSvc
     seq_cols, seq_rows = export_msi_table(msi, "InstallExecuteSequence")
     seq_map: dict[str, int] = {}
@@ -418,7 +418,7 @@ def cmd_verify_msi_tables(args: argparse.Namespace) -> int:
             failures.append(f"InstallExecuteSequence still references legacy {act!r}")
     for req_act in (
         "CloseGUI",
-        "CloseGUIDeferred",
+        "InstallInitialize",
         "InstallValidate",
         "RemoveExistingProducts",
         "InstallFinalize",
@@ -435,11 +435,28 @@ def cmd_verify_msi_tables(args: argparse.Namespace) -> int:
             failures.append(
                 f"CloseGUI (seq {seq_map['CloseGUI']}) must run before InstallValidate (seq {seq_map['InstallValidate']})"
             )
-    if "CloseGUIDeferred" in seq_map and "RemoveExistingProducts" in seq_map:
-        if seq_map["CloseGUIDeferred"] >= seq_map["RemoveExistingProducts"]:
+    # Regression gate for the 4.14.9-2 incident: a deferred CloseGUI scheduled Before=RemoveExistingProducts landed
+    # between InstallInitialize and RemoveExistingProducts, so every install failed with Windows Installer error 2613
+    # ("RemoveExistingProducts action sequenced incorrectly", exit 1603).
+    if "CloseGUIDeferred" in seq_map:
+        failures.append("InstallExecuteSequence still schedules CloseGUIDeferred (caused error 2613 in 4.14.9-2)")
+    rep = seq_map.get("RemoveExistingProducts")
+    if rep is not None:
+        iv, ii = seq_map.get("InstallValidate"), seq_map.get("InstallInitialize")
+        ie = max((seq_map[a] for a in ("InstallExecute", "InstallExecuteAgain") if a in seq_map), default=None)
+        fin = seq_map.get("InstallFinalize")
+        between_ii = sorted(a for a, n in seq_map.items() if ii is not None and ii < n < rep)
+        if iv is not None and ii is not None and iv < rep < ii:
+            pass  # legal: after InstallValidate, before InstallInitialize (MajorUpgrade afterInstallValidate)
+        elif ii is not None and rep > ii and not between_ii:
+            pass  # legal: immediately after InstallInitialize (MajorUpgrade afterInstallInitialize)
+        elif ie is not None and fin is not None and ie < rep < fin:
+            pass  # legal: between InstallExecute/InstallExecuteAgain and InstallFinalize
+        else:
             failures.append(
-                f"CloseGUIDeferred (seq {seq_map['CloseGUIDeferred']}) must run before "
-                f"RemoveExistingProducts (seq {seq_map['RemoveExistingProducts']})"
+                f"RemoveExistingProducts (seq {rep}) is not in a legal position (Windows Installer error 2613): "
+                f"InstallValidate={iv}, InstallInitialize={ii}, actions between InstallInitialize and "
+                f"RemoveExistingProducts={between_ii}"
             )
     if "StartVindexSvc" in seq_map and "InstallFinalize" in seq_map:
         if seq_map["StartVindexSvc"] >= seq_map["InstallFinalize"]:
@@ -460,7 +477,7 @@ def cmd_verify_msi_tables(args: argparse.Namespace) -> int:
 
     print(
         f"verify-msi-tables: OK ({msi}; ProductVersion={props.get('ProductVersion')}, "
-        f"ServiceInstall={sorted(si_names)}, CloseGUI@{seq_map['CloseGUI']} < InstallValidate@{seq_map['InstallValidate']})"
+        f"ServiceInstall={sorted(si_names)}, CloseGUI@{seq_map['CloseGUI']} < InstallValidate@{seq_map['InstallValidate']}, InstallInitialize@{seq_map['InstallInitialize']}, RemoveExistingProducts@{seq_map['RemoveExistingProducts']})"
     )
     return 0
 
