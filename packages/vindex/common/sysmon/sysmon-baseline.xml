@@ -72,7 +72,7 @@
     the writer hash. EID 10 SourceProcessGUID joins the same way.
     EID 7 is the only event with Signature/SignatureStatus. This file logs
     the main-image load of lsass, winlogon, services, csrss, Defender,
-    Sysmon64, Sysmon64a, vindex-agent, wazuh-agent and osqueryd (one event per process start) so
+    Sysmon64, Sysmon64a, wazuh-agent, vindex-agent and osqueryd (one event per process start) so
     their signer+hash exist, and every non-Microsoft or non-Valid load INTO
     lsass and the security tools (T1547.005 SSP/AP, T1556, T1574).
 
@@ -181,11 +181,9 @@
     <!-- EID 3 NetworkConnect: TIMELINE (would be DETECT via 92101-92110 and
          61605). LOLBins + anything running from user-writable paths (AppData
          malware C2) + Office + lateral-movement ports. Not every Chrome/Edge
-         lookup. NOTE: the acme agent.conf suppresses EID 3 at the subscription
-         and local rule 61605 is level 0 (owner 2026-09-01), so the pipeline has
-         no process-to-destination telemetry from 002 today; the sensor keeps
-         emitting locally so an on-endpoint timeline still has it. Lifting the
-         suppression is an agent.conf decision, not a sensor one. -->
+         lookup. The acme agent.conf no longer suppresses EID 3 (verified
+         2026-12-01: DEMO-WIN ships it); an endpoint that sends almost none is
+         running an older sensor config and needs this baseline applied. -->
     <RuleGroup groupRelation="or">
       <NetworkConnect onmatch="include">
         <Image name="technique_id=T1059.001,technique_name=PowerShell" condition="end with">\powershell.exe</Image>
@@ -272,7 +270,7 @@
            - the main-image load of the protected/security processes, one
              event per process start, so Signature+Hashes exist for #573/#613
              (lsass, csrss, winlogon, services, MsMpEng, NisSrv,
-             MpDefenderCoreService, Sysmon64, Sysmon64a, vindex-agent, wazuh-agent, osqueryd).
+             MpDefenderCoreService, Sysmon64, Sysmon64a, wazuh-agent, vindex-agent, osqueryd).
          Do not log every Valid taskschd.dll (92154 flood; agent.conf also
          suppresses it). -->
     <RuleGroup groupRelation="or">
@@ -323,10 +321,10 @@
           <Signature condition="excludes">Microsoft</Signature>
         </Rule>
         <Rule groupRelation="and">
-          <Image name="technique_id=T1574.002,technique_name=DLL Side-Loading into system or security process" condition="contains any">\winlogon.exe;\services.exe;\spoolsv.exe;\svchost.exe;\MsMpEng.exe;\NisSrv.exe;\MpDefenderCoreService.exe;\Sysmon64a.exe;\Sysmon64.exe;\vindex-agent.exe;\wazuh-agent.exe;\osqueryd.exe</Image>
+          <Image name="technique_id=T1574.002,technique_name=DLL Side-Loading into system or security process" condition="contains any">\winlogon.exe;\services.exe;\spoolsv.exe;\svchost.exe;\MsMpEng.exe;\NisSrv.exe;\MpDefenderCoreService.exe;\Sysmon64a.exe;\Sysmon64.exe;\wazuh-agent.exe;\vindex-agent.exe;\osqueryd.exe</Image>
           <SignatureStatus condition="is not">Valid</SignatureStatus>
         </Rule>
-        <ImageLoaded name="technique_id=T1036,technique_name=Image identity of protected and security processes" condition="contains any">\lsass.exe;\csrss.exe;\winlogon.exe;\services.exe;\MsMpEng.exe;\NisSrv.exe;\MpDefenderCoreService.exe;\Sysmon64a.exe;\Sysmon64.exe;\vindex-agent.exe;\wazuh-agent.exe;\osqueryd.exe</ImageLoaded>
+        <ImageLoaded name="technique_id=T1036,technique_name=Image identity of protected and security processes" condition="contains any">\lsass.exe;\csrss.exe;\winlogon.exe;\services.exe;\MsMpEng.exe;\NisSrv.exe;\MpDefenderCoreService.exe;\Sysmon64a.exe;\Sysmon64.exe;\wazuh-agent.exe;\vindex-agent.exe;\osqueryd.exe</ImageLoaded>
       </ImageLoad>
     </RuleGroup>
 
@@ -381,19 +379,19 @@
         </Rule>
         <Rule groupRelation="and">
           <TargetImage condition="end with">\csrss.exe</TargetImage>
-          <GrantedAccess>0x1F1FFF</GrantedAccess>
+          <GrantedAccess condition="contains any">0x40;0x1000;0x1010;0x1038;0x1410;0x1418;0x1438;0x143a;0x100000;0x1f0fff;0x1f1fff;0x1f2fff;0x1f3fff;0x1fffff</GrantedAccess>
         </Rule>
         <Rule groupRelation="and">
           <TargetImage condition="end with">\winlogon.exe</TargetImage>
-          <GrantedAccess>0x1F1FFF</GrantedAccess>
+          <GrantedAccess condition="contains any">0x40;0x1000;0x1010;0x1038;0x1410;0x1418;0x1438;0x143a;0x100000;0x1f0fff;0x1f1fff;0x1f2fff;0x1f3fff;0x1fffff</GrantedAccess>
         </Rule>
         <Rule groupRelation="and">
           <TargetImage condition="end with">\wininit.exe</TargetImage>
-          <GrantedAccess>0x1F1FFF</GrantedAccess>
+          <GrantedAccess condition="contains any">0x40;0x1000;0x1010;0x1038;0x1410;0x1418;0x1438;0x143a;0x100000;0x1f0fff;0x1f1fff;0x1f2fff;0x1f3fff;0x1fffff</GrantedAccess>
         </Rule>
         <Rule groupRelation="and">
           <TargetImage condition="end with">\services.exe</TargetImage>
-          <GrantedAccess>0x1F1FFF</GrantedAccess>
+          <GrantedAccess condition="contains any">0x40;0x1000;0x1010;0x1038;0x1410;0x1418;0x1438;0x143a;0x100000;0x1f0fff;0x1f1fff;0x1f2fff;0x1f3fff;0x1fffff</GrantedAccess>
         </Rule>
         <Rule groupRelation="and">
           <TargetImage name="technique_id=T1055,technique_name=Process Injection" condition="end with">\explorer.exe</TargetImage>

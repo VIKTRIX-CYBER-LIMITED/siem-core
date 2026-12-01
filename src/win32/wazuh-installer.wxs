@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
-    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9.3" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
+    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9.4" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
         <Package Description="Vindex Agent connects this device to the Vindex security console: log analysis, file integrity monitoring, intrusion detection, Sysmon telemetry and policy monitoring. Based on the Wazuh agent (GPLv2)." Comments="vindex-agent" InstallerVersion="200" Compressed="yes" />
         <Media Id="1" Cabinet="simple.cab" EmbedCab="yes" CompressionLevel="high" />
 
