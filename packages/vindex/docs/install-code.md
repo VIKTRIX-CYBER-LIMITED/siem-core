@@ -38,6 +38,11 @@ Explicit installer parameters (`VINDEX_MANAGER=…`, `--manager …`) override f
 installed agent, the code is decoded and validated, so an expired code still fails the upgrade,
 but `ossec.conf` is left alone unless `VINDEX_RECONFIGURE=1` is also given. With the flag, only
 `m`, `p`, `r` and `rp` are applied: the server address and port and the enrolment server and port.
+A code without `p` or `rp` means the default port (1514 or 1515), as on a fresh install: the
+console leaves them out when they are the defaults. So a move driven by a code always sets both
+ports, and moving back with a default-port code really returns to 1514/1515. An explicit
+`VINDEX_MANAGER_PORT` or `VINDEX_REGISTRATION_PORT` still wins. Only a move driven by explicit
+properties without a code keeps a port that is not given.
 `g` and `k` change nothing on an agent that is already enrolled. See "Upgrading an installed
 Windows agent" in `../README.md`.
 

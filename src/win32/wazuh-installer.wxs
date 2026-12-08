@@ -246,8 +246,9 @@
             <Custom Action="SetVindexInExecute" Before="VindexDecodeInstallCode">INSTALL_CODE &lt;&gt; "" AND (NOT Installed OR (VINDEX_RECONFIGURE = "1" AND NOT (REMOVE~="ALL")))</Custom>
             <Custom Action="VindexDecodeInstallCode" Before="SetCustomActionDataValue">INSTALL_CODE &lt;&gt; "" AND (NOT Installed OR (VINDEX_RECONFIGURE = "1" AND NOT (REMOVE~="ALL")))</Custom>
             <!-- Vindex: VINDEX_RECONFIGURE on a major upgrade or a re-run of the installed version. A fresh install
-                 already writes these values through CustomAction_InstallerScripts, so it is not repeated there. -->
-            <Custom Action="VindexPrepareReconfigure" After="CustomAction_InstallerScripts">VINDEX_RECONFIGURE = "1" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
+                 already writes these values through CustomAction_InstallerScripts, so it is not repeated there.
+                 Prepare runs for any non-empty value so that a value other than 1 or 0 fails instead of being ignored. -->
+            <Custom Action="VindexPrepareReconfigure" After="CustomAction_InstallerScripts">VINDEX_RECONFIGURE &lt;&gt; "" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
             <Custom Action="VindexReconfigureRollback" Before="VindexReconfigure">VINDEX_RECONFIGURE = "1" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
             <Custom Action="VindexReconfigure" After="InstallFiles">VINDEX_RECONFIGURE = "1" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
             <Custom Action="VindexRestartAgent" Before="InstallFinalize">VINDEX_RECONFIGURE = "1" AND Installed AND NOT WIX_UPGRADE_DETECTED AND NOT (REMOVE~="ALL") AND VINDEXRUNNING = "Running"</Custom>

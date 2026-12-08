@@ -198,8 +198,19 @@ Function DecodeInstallCode()
     SetIfEmpty "VINDEX_MANAGER", fields("m")
     SetIfEmpty "VINDEX_AGENT_GROUP", fields("g")
     If fields.Exists("r") Then SetIfEmpty "VINDEX_REGISTRATION_SERVER", fields("r") Else SetIfEmpty "VINDEX_REGISTRATION_SERVER", fields("m")
-    If fields.Exists("p") Then SetIfEmpty "VINDEX_MANAGER_PORT", fields("p")
-    If fields.Exists("rp") Then SetIfEmpty "VINDEX_REGISTRATION_PORT", fields("rp")
+    ' A code without p/rp means the default ports (the console leaves them out when they are 1514
+    ' and 1515). On a fresh install the empty property already gives the default; on a
+    ' VINDEX_RECONFIGURE move an empty port would keep the current one, so the default is written.
+    If fields.Exists("p") Then
+        SetIfEmpty "VINDEX_MANAGER_PORT", fields("p")
+    ElseIf Session.Property("VINDEX_RECONFIGURE") = "1" Then
+        SetIfEmpty "VINDEX_MANAGER_PORT", "1514"
+    End If
+    If fields.Exists("rp") Then
+        SetIfEmpty "VINDEX_REGISTRATION_PORT", fields("rp")
+    ElseIf Session.Property("VINDEX_RECONFIGURE") = "1" Then
+        SetIfEmpty "VINDEX_REGISTRATION_PORT", "1515"
+    End If
     If fields.Exists("k") Then SetIfEmpty "VINDEX_REGISTRATION_PASSWORD", fields("k")
     Session.Property("VINDEX_CODE_VALID") = "1"
     Session.Property("VINDEX_CODE_ERROR") = ""
@@ -214,6 +225,9 @@ End Function
 ' protocol and <client><enrollment> manager_address and port, from VINDEX_MANAGER,
 ' VINDEX_MANAGER_PORT, VINDEX_PROTOCOL, VINDEX_REGISTRATION_SERVER, VINDEX_REGISTRATION_PORT or
 ' the INSTALL_CODE fields m, p, r, rp. client.keys and every other line of ossec.conf are kept.
+' With properties only, a port that is not given keeps its current value. With an INSTALL_CODE, a
+' code without p or rp means 1514 or 1515 (DecodeInstallCode), unless the property is given.
+' VINDEX_RECONFIGURE accepts "1" (move) or "0" (off); any other value fails the install.
 ' ---------------------------------------------------------------------------------------------
 
 Private Function CleanProp(ByVal name)
@@ -236,8 +250,18 @@ End Function
 ' Immediate: validate the target values before anything on the machine changes, then hand them to
 ' the deferred and rollback actions. Fails the install (nothing changed yet) on any invalid value.
 Function PrepareReconfigure()
-    Dim m, p, proto, r, rp, home, stamp, bad
+    Dim m, p, proto, r, rp, home, stamp, bad, flag
     PrepareReconfigure = ERROR_SUCCESS
+    flag = Session.Property("VINDEX_RECONFIGURE")
+    If flag = "0" Then
+        LogInfo "VINDEX_RECONFIGURE=0: ossec.conf is left unchanged."
+        Exit Function
+    End If
+    If flag <> "1" Then
+        LogInfo "VINDEX_RECONFIGURE must be 1 (move this agent) or 0; got '" & flag & "'. Nothing was changed."
+        PrepareReconfigure = ERROR_INSTALL_FAILURE
+        Exit Function
+    End If
     m = CleanProp("VINDEX_MANAGER")
     p = CleanProp("VINDEX_MANAGER_PORT")
     proto = CleanProp("VINDEX_PROTOCOL")
@@ -332,13 +356,27 @@ End Function
 ' be validated. Returns the new ossec.conf text; summary receives "old -> new".
 Function RewriteClientSection(ByVal conf, ByVal m, ByVal p, ByVal proto, ByVal r, ByVal rp, ByRef summary)
     Dim re, ms, client, cStart, servers, template, indent, srvIndent, addrs, protos, i, body
-    Dim blocks, enrol, ebody, regServer, newClient, k
+    Dim blocks, enrol, ebody, regServer, newClient, k, before
     Set re = New RegExp
+    re.Global = True
     re.Pattern = "<client>[\s\S]*?</client>"
     Set ms = re.Execute(conf)
-    If ms.Count = 0 Then Err.Raise vbObjectError + 20, "Vindex", "ossec.conf has no <client> section"
-    client = ms(0).Value
-    cStart = ms(0).FirstIndex
+    ' The first <client> section that is not inside an XML comment.
+    cStart = -1
+    For k = 0 To ms.Count - 1
+        before = Left(conf, ms(k).FirstIndex)
+        If InStrRev(before, "<!--") <= InStrRev(before, "-->") Then
+            client = ms(k).Value
+            cStart = ms(k).FirstIndex
+            Exit For
+        End If
+    Next
+    re.Global = False
+    If cStart < 0 Then Err.Raise vbObjectError + 20, "Vindex", "ossec.conf has no <client> section"
+    ' A comment inside <client> could hold a <server> block that the rewrite below would treat as
+    ' live. Refuse rather than guess; the admin removes the comment and runs the move again.
+    If InStr(client, "<!--") > 0 Then Err.Raise vbObjectError + 22, "Vindex", _
+        "ossec.conf <client> section contains an XML comment; remove it and run VINDEX_RECONFIGURE again"
     newClient = client
 
     re.Global = True

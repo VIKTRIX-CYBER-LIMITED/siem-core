@@ -112,11 +112,21 @@ parts of the existing `ossec.conf`, keeping `client.keys` and every other line:
 The values come from `VINDEX_MANAGER`, `VINDEX_MANAGER_PORT`, `VINDEX_PROTOCOL`,
 `VINDEX_REGISTRATION_SERVER` and `VINDEX_REGISTRATION_PORT`, or from the `INSTALL_CODE` fields
 `m`, `p`, `r` and `rp`. Explicit properties win.
+- **Ports.** With properties only, a port that is not given keeps its current value. With an
+  `INSTALL_CODE`, a code without `p` or `rp` means 1514 or 1515, so a code always sets both
+  ports (unless `VINDEX_MANAGER_PORT` or `VINDEX_REGISTRATION_PORT` is given). Moving back to a
+  manager on the default ports with that manager's code therefore drops 1524/1525.
+- **Flag value.** Only `1` moves the agent. `0` means off. Any other value (`yes`, `true`) fails
+  the install with nothing changed, instead of quietly running a plain upgrade.
 
 How it behaves:
 - **Validation.** Values pass the install-code checks (no XML metacharacters; ports 1 to 65535;
   protocol `tcp` or `udp`) before anything changes. An invalid value, or the flag with no value,
   fails the install with nothing changed.
+- **Comments.** If the `<client>` section of `ossec.conf` contains an XML comment, the move is
+  refused and the install fails with `ossec.conf` unchanged (a commented `<server>` could be
+  mistaken for the live one). Remove the comment and run it again. Commented-out sections outside
+  `<client>` are ignored.
 - **Backup.** `ossec.conf` is first copied to `vindex-reconfigure-<timestamp>-ossec.conf` in the
   install folder. The change is logged in `vindex\setup.log` as old → new servers and enrolment.
   If the install fails afterwards, a rollback action restores the backup.
