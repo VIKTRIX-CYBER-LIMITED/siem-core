@@ -16,12 +16,16 @@
     as defence evasion (T1070.001).
   - Register the daily SYSTEM task 'Vindex Sysmon archive prune'. Sysmon has no quota for its
     FileDelete archive (C:\viktrix-sysmon); a full archive filled endpoint disks (#729, spec 843).
-  - Audit policy (AUDIT_POLICY=apply, the default): turn on Process Creation success (4688) with
-    the command line, Other Object Access Events success (4698 scheduled-task creation) and Logon
-    success and failure (4624/4625). Subcategories are addressed by GUID, so this works on any
-    display language. Settings that are already on are left on; nothing is turned off; Filtering
-    Platform Connection and Packet Drop (5156/5157/5152) are never touched. The value found before
-    the first change is stored and restored on uninstall, only where this installer changed it.
+  - Audit policy (AUDIT_POLICY=apply, the default), run after the Sysmon step: turn on Other Object
+    Access Events success (4698 scheduled-task creation) and Logon success and failure
+    (4624/4625). Process Creation success (4688) with the command line is turned on only when no
+    Sysmon service is running: Sysmon event 1 already records every launch, and 4688 next to it
+    doubles each launch. When Sysmon is running and an earlier Vindex revision turned 4688 on, the
+    value found before that change is put back, but only while 4688 still holds what Vindex set.
+    Subcategories are addressed by GUID, so this works on any display language. Settings that are
+    already on are left on; Filtering Platform Connection and Packet Drop (5156/5157/5152) are
+    never touched. The value found before the first change is stored and restored on uninstall,
+    only where this installer changed it and the setting still holds what it set.
   - Uninstall removes the task, removes Sysmon only if this installer installed it, and puts back
     any audit setting this installer changed.
 
@@ -43,8 +47,8 @@ param(
     [int]$SysmonArchiveRetentionDays = 14,
     [int]$SysmonArchiveMaxSizeMB = 2048,
     [int]$SysmonLogMaxMB = 256,
-    # apply (default) turns on the audit subcategories above; skip leaves audit policy alone
-    # (for example when a domain GPO manages advanced audit policy).
+    # apply (default) turns on the audit subcategories above; skip leaves audit policy alone, with
+    # no enable and no restore (for example when a domain GPO manages advanced audit policy).
     [string]$AuditPolicy = 'apply'
 )
 
@@ -91,6 +95,12 @@ function Get-SysmonService {
     # Sysmon installs as Sysmon or Sysmon64 (Sysmon64a on ARM64); the driver is SysmonDrv.
     return Get-Service -Name 'Sysmon', 'Sysmon64', 'Sysmon64a' -ErrorAction SilentlyContinue |
         Select-Object -First 1
+}
+
+function Test-SysmonActive {
+    # Observed state, read after the Sysmon step: a stopped or disabled Sysmon records nothing.
+    $s = Get-SysmonService
+    return [bool]($s -and ([string]$s.Status -in @('Running', 'StartPending')))
 }
 
 function Get-SysmonBinaryName {
@@ -175,8 +185,9 @@ function Register-SysmonArchivePrune {
 # Advanced audit subcategories, by GUID ([MS-GPAC] 2.2.1.2). Want: 1 = success, 2 = failure, 3 = both.
 # Filtering Platform Connection {0CCE9226-...} and Packet Drop {0CCE9225-...} are deliberately absent.
 $AuditKey = Join-Path $StateKey 'AuditPolicy'
+$ProcessCreationGuid = '{0CCE922B-69AE-11D9-BED3-505054503030}'
 $AuditWanted = @(
-    @{ Name = 'Process Creation'; Guid = '{0CCE922B-69AE-11D9-BED3-505054503030}'; Want = 1 },
+    @{ Name = 'Process Creation'; Guid = $ProcessCreationGuid; Want = 1 },
     @{ Name = 'Other Object Access Events'; Guid = '{0CCE9227-69AE-11D9-BED3-505054503030}'; Want = 1 },
     @{ Name = 'Logon'; Guid = '{0CCE9215-69AE-11D9-BED3-505054503030}'; Want = 3 }
 )
@@ -226,7 +237,7 @@ function Get-AuditPolicyBits {
 
 function Format-AuditBits([object]$Bits) {
     if ($null -eq $Bits) { return 'unknown' }
-    switch ([int]$Bits) { 0 { 'none' } 1 { 'success' } 2 { 'failure' } 3 { 'success+failure' } }
+    switch ([int]$Bits) { 0 { 'none' } 1 { 'success' } 2 { 'failure' } 3 { 'success+failure' } default { 'unknown' } }
 }
 
 function Set-AuditBits([string]$Guid, [int]$Bits) {
@@ -241,12 +252,76 @@ function Get-CmdLineSetting {
     return -1  # absent
 }
 
-function Install-AuditPolicy {
-    if ($AuditPolicy -eq 'skip') { Write-Log 'AUDIT_POLICY=skip: audit policy not touched.'; return }
+function Restore-CmdLineSetting([int]$Prior) {
+    # Puts back the command-line value found before Vindex set it to 1, only while it is still 1.
+    if ((Get-CmdLineSetting) -ne 1) {
+        Write-Log "Audit: $CmdLineValue changed since Vindex set it; left as is."
+    } elseif ($Prior -lt 0) {
+        Remove-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -ErrorAction SilentlyContinue
+        Write-Log "Audit: $CmdLineValue removed (it was absent before Vindex)."
+    } else {
+        Set-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -Value $Prior -Type DWord
+        Write-Log "Audit: $CmdLineValue restored to $Prior."
+    }
+}
+
+function Remove-AuditRecord([object]$Stored, [string[]]$Names) {
+    foreach ($name in $Names) {
+        if ($Stored -and $Stored.PSObject.Properties[$name]) { Remove-ItemProperty -Path $AuditKey -Name $name }
+    }
+}
+
+function Release-ProcessCreation([object]$Stored, [hashtable]$Now, [string]$SysmonName) {
+    # Sysmon is running, so Vindex no longer wants 4688. If an earlier revision turned it on, put
+    # back the value found before, but only while the current value is readable and still what
+    # Vindex applied. The record is removed in every case: kept, a 4688 setting that an
+    # administrator makes later would match it, and a later run or uninstall would undo it.
+    if (-not ($Stored -and $Stored.PSObject.Properties[$ProcessCreationGuid])) { return }
+    $appliedName = $ProcessCreationGuid + '.Applied'
+    $prior = [int]$Stored.($ProcessCreationGuid)
+    $applied = if ($Stored.PSObject.Properties[$appliedName]) { [int]$Stored.($appliedName) } else { -1 }
+    $restored = $false
+    if (-not $Now.ContainsKey($ProcessCreationGuid)) {
+        Write-Log "Audit: Process Creation current value unreadable; left as is (Vindex had set $(Format-AuditBits $applied))."
+    } elseif ([int]$Now[$ProcessCreationGuid] -ne $applied) {
+        Write-Log "Audit: Process Creation is now $(Format-AuditBits $Now[$ProcessCreationGuid]), not what Vindex set ($(Format-AuditBits $applied)); left as is."
+    } else {
+        Set-AuditBits $ProcessCreationGuid $prior
+        $restored = $true
+        Write-Log "Audit: Process Creation $(Format-AuditBits $applied) -> $(Format-AuditBits $prior) (Sysmon $SysmonName running; an earlier Vindex revision had enabled it)."
+    }
+    Remove-AuditRecord $Stored @($ProcessCreationGuid, $appliedName)
+    Write-Log 'Audit: Vindex record for Process Creation removed.'
+    # The command line belongs to 4688: put it back only together with Process Creation. When
+    # Process Creation was left as is, its record stays for uninstall.
+    if ($restored -and $Stored.PSObject.Properties[$CmdLineValue]) {
+        Restore-CmdLineSetting ([int]$Stored.($CmdLineValue))
+        Remove-AuditRecord $Stored @($CmdLineValue)
+    }
+}
+
+function Install-AuditPolicy([bool]$SysmonActive) {
+    if ($AuditPolicy -eq 'skip') {
+        $stored = Get-ItemProperty -Path $AuditKey -ErrorAction SilentlyContinue
+        if ($stored -and $stored.PSObject.Properties[$ProcessCreationGuid]) {
+            Write-Log 'AUDIT_POLICY=skip: Process Creation (4688) was enabled by an earlier Vindex revision and is not restored.'
+        }
+        Write-Log 'AUDIT_POLICY=skip: audit policy not touched.'
+        return
+    }
     Initialize-RegistryKey $AuditKey
-    $stored = Get-ItemProperty -Path $AuditKey -ErrorAction SilentlyContinue
+    # Read every subcategory, Process Creation included, so a release can compare its current value.
     $before = Get-AuditPolicyBits
-    foreach ($want in $AuditWanted) {
+    $manage = $AuditWanted
+    $sysmonName = ''
+    if ($SysmonActive) {
+        $sysmonName = [string](Get-SysmonService).Name
+        Release-ProcessCreation (Get-ItemProperty -Path $AuditKey -ErrorAction SilentlyContinue) $before $sysmonName
+        $manage = @($AuditWanted | Where-Object { $_.Guid -ne $ProcessCreationGuid })
+        Write-Log "Audit: Process Creation (4688) not enabled; Sysmon $sysmonName is running and records process creation (event 1)."
+    }
+    $stored = Get-ItemProperty -Path $AuditKey -ErrorAction SilentlyContinue
+    foreach ($want in $manage) {
         if (-not $before.ContainsKey($want.Guid)) {
             # Unknown prior state: turn the bits on, but record nothing, so uninstall never guesses.
             Write-Log "Audit: $($want.Name) prior state unreadable; enabling without recording it."
@@ -269,27 +344,30 @@ function Install-AuditPolicy {
         Set-ItemProperty -Path $AuditKey -Name ($want.Guid + '.Applied') -Value $new -Type DWord
         Write-Log "Audit: $($want.Name) $(Format-AuditBits $old) -> $(Format-AuditBits $new)."
     }
-    $cmd = Get-CmdLineSetting
-    if ($cmd -eq 1) {
-        Write-Log "Audit: $CmdLineValue already 1; unchanged."
-    } else {
-        Initialize-RegistryKey $CmdLineKey
-        Set-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -Value 1 -Type DWord
-        if (-not ($stored -and $stored.PSObject.Properties[$CmdLineValue])) {
-            Set-ItemProperty -Path $AuditKey -Name $CmdLineValue -Value $cmd -Type DWord
+    if (-not $SysmonActive) {
+        $cmd = Get-CmdLineSetting
+        if ($cmd -eq 1) {
+            Write-Log "Audit: $CmdLineValue already 1; unchanged."
+        } else {
+            Initialize-RegistryKey $CmdLineKey
+            Set-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -Value 1 -Type DWord
+            if (-not ($stored -and $stored.PSObject.Properties[$CmdLineValue])) {
+                Set-ItemProperty -Path $AuditKey -Name $CmdLineValue -Value $cmd -Type DWord
+            }
+            Write-Log "Audit: $CmdLineValue $(if ($cmd -lt 0) { 'absent' } else { $cmd }) -> 1."
         }
-        Write-Log "Audit: $CmdLineValue $(if ($cmd -lt 0) { 'absent' } else { $cmd }) -> 1."
     }
     $after = Get-AuditPolicyBits
     $summary = ($AuditWanted | ForEach-Object {
-            '{0}: {1} -> {2}' -f $_.Name, (Format-AuditBits $before[$_.Guid]), (Format-AuditBits $after[$_.Guid])
+            $note = if ($SysmonActive -and $_.Guid -eq $ProcessCreationGuid) { " (not managed: Sysmon $sysmonName running)" } else { '' }
+            '{0}: {1} -> {2}{3}' -f $_.Name, (Format-AuditBits $before[$_.Guid]), (Format-AuditBits $after[$_.Guid]), $note
         }) -join '; '
     Write-Log "Audit policy before/after: $summary"
 }
 
 function Restore-AuditPolicy {
-    # Puts back only what this installer changed, and only while the setting still holds the value
-    # the installer applied (a GPO or an administrator may have changed it since).
+    # Puts back only what this installer changed, and only while the setting is readable and still
+    # holds the value the installer applied (a GPO or an administrator may have changed it since).
     $stored = Get-ItemProperty -Path $AuditKey -ErrorAction SilentlyContinue
     if (-not $stored) { Write-Log 'Audit: no audit change recorded by Vindex; audit policy left as is.'; return }
     $now = Get-AuditPolicyBits
@@ -297,25 +375,18 @@ function Restore-AuditPolicy {
         if (-not $stored.PSObject.Properties[$want.Guid]) { continue }
         $prior = [int]$stored.($want.Guid)
         $applied = if ($stored.PSObject.Properties[$want.Guid + '.Applied']) { [int]$stored.($want.Guid + '.Applied') } else { -1 }
-        if ($now.ContainsKey($want.Guid) -and [int]$now[$want.Guid] -ne $applied) {
+        if (-not $now.ContainsKey($want.Guid)) {
+            Write-Log "Audit: $($want.Name) current value unreadable; left as is."
+            continue
+        }
+        if ([int]$now[$want.Guid] -ne $applied) {
             Write-Log "Audit: $($want.Name) is now $(Format-AuditBits $now[$want.Guid]), not what Vindex set; left as is."
             continue
         }
         Set-AuditBits $want.Guid $prior
         Write-Log "Audit: $($want.Name) restored to $(Format-AuditBits $prior)."
     }
-    if ($stored.PSObject.Properties[$CmdLineValue]) {
-        $prior = [int]$stored.$CmdLineValue
-        if ((Get-CmdLineSetting) -ne 1) {
-            Write-Log "Audit: $CmdLineValue changed since install; left as is."
-        } elseif ($prior -lt 0) {
-            Remove-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -ErrorAction SilentlyContinue
-            Write-Log "Audit: $CmdLineValue removed (it was absent before Vindex)."
-        } else {
-            Set-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -Value $prior -Type DWord
-            Write-Log "Audit: $CmdLineValue restored to $prior."
-        }
-    }
+    if ($stored.PSObject.Properties[$CmdLineValue]) { Restore-CmdLineSetting ([int]$stored.$CmdLineValue) }
 }
 
 function Install-Sysmon {
@@ -369,9 +440,12 @@ function Uninstall-Vindex {
 try {
     Write-Log "vindex-endpoint-setup $Mode (SYSMON=$Sysmon, SYSMON_CONFIG=$SysmonConfig, AUDIT_POLICY=$AuditPolicy)"
     if ($Mode -eq 'install') {
-        # Audit policy is independent of Sysmon: SYSMON=skip or a Sysmon failure must not skip it.
-        try { Install-AuditPolicy } catch { Write-Log "ERROR: audit policy: $($_.Exception.Message) (agent install continues)." }
-        Install-Sysmon
+        # Sysmon first: the audit step decides Process Creation from whether Sysmon is running.
+        # Its error is kept so SYSMON=required still fails the install after the audit step ran.
+        $sysmonError = $null
+        try { Install-Sysmon } catch { $sysmonError = $_ }
+        try { Install-AuditPolicy -SysmonActive (Test-SysmonActive) } catch { Write-Log "ERROR: audit policy: $($_.Exception.Message) (agent install continues)." }
+        if ($sysmonError) { throw $sysmonError }
     } else { Uninstall-Vindex }
     exit 0
 } catch {

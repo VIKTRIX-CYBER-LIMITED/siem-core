@@ -12,9 +12,9 @@ next branch is cut when the manager is upgraded.
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| Package | `vindex-agent-4.14.9-5.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
+| Package | `vindex-agent-4.14.9-6.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
 | Enrolment | `INSTALL_CODE=` or install-code page | `install.sh --code` or `vindex-agent enrol` | `vindex-agent enrol` |
-| Telemetry extras | Sysmon with `sysmon-baseline.xml`; audit policy for 4688 (with command line), 4698 and 4624/4625 | auditd + `50-soc-audit.rules`, audit.log collected | none (unified logs from the agent) |
+| Telemetry extras | Sysmon with `sysmon-baseline.xml`; audit policy for 4698 and 4624/4625, plus 4688 (with command line) when Sysmon is not running | auditd + `50-soc-audit.rules`, audit.log collected | none (unified logs from the agent) |
 | SOC response scripts | `soc-block-ip*`, `soc-hash-file`, `soc-investigate-ip` | `soc-block-ip` | none |
 | Housekeeping | `Vindex Sysmon archive prune` task; Sysmon log capped at 256 MB, overwriting | none | none |
 
@@ -98,9 +98,9 @@ transaction, without a reboot.
 
 ```powershell
 # Plain in-place upgrade (keeps agent ID, key, group and ossec.conf)
-msiexec /i vindex-agent-4.14.9-5.msi /qn /l*v C:\Windows\Temp\vindex-upgrade.log
+msiexec /i vindex-agent-4.14.9-6.msi /qn /l*v C:\Windows\Temp\vindex-upgrade.log
 # Also replace an existing Sysmon config with the bundled baseline
-msiexec /i vindex-agent-4.14.9-5.msi SYSMON_CONFIG=replace /qn /l*v C:\Windows\Temp\vindex-upgrade.log
+msiexec /i vindex-agent-4.14.9-6.msi SYSMON_CONFIG=replace /qn /l*v C:\Windows\Temp\vindex-upgrade.log
 ```
 
 **Moving an agent to another manager or port: `VINDEX_RECONFIGURE=1`.** This applies on an upgrade
@@ -146,7 +146,7 @@ How it behaves:
 ```powershell
 # Upgrade and move to a second on-prem Vindex VM behind the same public address
 # (WAN 1524 -> VM:1514 agent traffic, WAN 1525 -> VM:1515 enrolment)
-msiexec /i vindex-agent-4.14.9-5.msi VINDEX_RECONFIGURE=1 VINDEX_MANAGER=agent.example.com VINDEX_MANAGER_PORT=1524 VINDEX_REGISTRATION_SERVER=agent.example.com VINDEX_REGISTRATION_PORT=1525 /qn /l*v C:\Windows\Temp\vindex-move.log
+msiexec /i vindex-agent-4.14.9-6.msi VINDEX_RECONFIGURE=1 VINDEX_MANAGER=agent.example.com VINDEX_MANAGER_PORT=1524 VINDEX_REGISTRATION_SERVER=agent.example.com VINDEX_REGISTRATION_PORT=1525 /qn /l*v C:\Windows\Temp\vindex-move.log
 ```
 
 A different manager does not know this agent's key. Unless the agent's `client.keys` entry is
@@ -160,7 +160,7 @@ allowed). The downgrade keeps:
 - `client.keys`;
 - a reconfigured `ossec.conf` (restore the `vindex-reconfigure-*-ossec.conf` backup by hand if
   needed);
-- the audit policy that -5 set.
+- the audit policy that -5 or -6 set.
 
 The -4 uninstaller does not know the stored audit values and deletes them without restoring them.
 
@@ -252,19 +252,28 @@ agent/latest/install.sh                          (copy of the current release's 
   manager and ports (see "Upgrading an installed Windows agent")
 
 **Audit policy (`AUDIT_POLICY=apply`, the default; every install and upgrade).** `auditpol`
-addresses each subcategory by GUID, so this works in any display language. It turns on:
-- Process Creation success (4688), plus
-  `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit\ProcessCreationIncludeCmdLine_Enabled=1`;
+addresses each subcategory by GUID, so this works in any display language. It runs after the
+Sysmon step and turns on:
 - Other Object Access Events success (4698 scheduled-task creation);
-- Logon success and failure (4624/4625).
+- Logon success and failure (4624/4625);
+- only when no Sysmon service (`Sysmon`, `Sysmon64`, `Sysmon64a`) is running: Process Creation
+  success (4688), plus
+  `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit\ProcessCreationIncludeCmdLine_Enabled=1`.
+  Sysmon event 1 already records every launch; 4688 next to it doubles each one. This follows
+  the running service, not `SYSMON`: with `SYSMON=skip` and a customer Sysmon running, 4688 is
+  not turned on either.
 
-It never turns a setting off. It neither enables nor changes Filtering Platform Connection or
+When Sysmon is running and an earlier revision (4.14.9-5) turned 4688 on, the install puts back
+the value found before that change, but only while 4688 is readable and still holds what Vindex
+set; the command-line value is put back with it. The stored record for 4688 is removed either way.
+Apart from that it never turns a setting off. It neither enables nor changes Filtering Platform Connection or
 Packet Drop (5156/5157/5152). The before and after state goes to `setup.log`. The value found
 before the first change is stored under `HKLM\SOFTWARE\Viktrix\Vindex\AuditPolicy`. Uninstall
 restores only the settings this installer changed, and only while they still hold the value it set.
 
 A domain GPO that configures advanced audit policy wins at the next policy refresh. Use
-`AUDIT_POLICY=skip` there and set these subcategories in the GPO.
+`AUDIT_POLICY=skip` there and set these subcategories in the GPO. `AUDIT_POLICY=skip` changes nothing,
+including the 4688 restore above.
 
 A fresh install with a manager (`INSTALL_CODE`, `VINDEX_MANAGER` or `ADDRESS`) starts `VindexSvc`
 when it finishes, so the agent enrols without a reboot. Without a manager the service stays stopped
