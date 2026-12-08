@@ -65,6 +65,10 @@ rm -rf "$WORK/tree" "$WORK/debug-stage" "$WORK/pe-pre-strip.json" "$WORK/sig-sta
 mkdir -p "$WORK/tree" "$WORK/debug-stage"
 (cd "$WORK/tree" && unzip -q "$WORK/$ZIP")
 SRC="$WORK/tree/wazuh-local-src"
+# A reused zip (SKIP_COMPILE=1) carries the installer sources of the build that made it.
+# Overwrite the tracked installer sources (WiX, scripts, Vindex assets) with HEAD's, so
+# the MSI holds exactly the commit recorded in the checksums manifest.
+git -C "$REPO" archive HEAD -- src/win32 packages/vindex | tar -x -C "$SRC"
 
 # 3. Snapshot pre-strip PE metadata & stage unstripped debug binaries BEFORE stripping.
 python3 "$VERIFY_PY" pe-snapshot "$SRC" "$WORK/pe-pre-strip.json"
