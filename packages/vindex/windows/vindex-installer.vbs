@@ -486,9 +486,10 @@ Function ReconfigureOssecConf()
         ReconfigureOssecConf = ERROR_INSTALL_FAILURE
         Exit Function
     End If
-    On Error GoTo 0
     SetupLog home, "VINDEX_RECONFIGURE: " & summary & "; client.keys kept; backup " & backup
     LogInfo "VINDEX_RECONFIGURE: " & summary
+    Err.Clear
+    On Error GoTo 0
 End Function
 
 ' Rollback of ReconfigureOssecConf: put the backup back if one was made.

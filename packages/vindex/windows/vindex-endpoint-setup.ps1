@@ -81,6 +81,12 @@ function Write-Log([string]$Message) {
     Write-Host $line
 }
 
+function Initialize-RegistryKey([string]$Path) {
+    # New-Item -Force on an existing registry key recreates it empty, losing its values and
+    # subkeys (the stored audit and Sysmon state). Create the key only when it is missing.
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+}
+
 function Get-SysmonService {
     # Sysmon installs as Sysmon or Sysmon64 (Sysmon64a on ARM64); the driver is SysmonDrv.
     return Get-Service -Name 'Sysmon', 'Sysmon64', 'Sysmon64a' -ErrorAction SilentlyContinue |
@@ -237,7 +243,7 @@ function Get-CmdLineSetting {
 
 function Install-AuditPolicy {
     if ($AuditPolicy -eq 'skip') { Write-Log 'AUDIT_POLICY=skip: audit policy not touched.'; return }
-    New-Item -Path $AuditKey -Force | Out-Null
+    Initialize-RegistryKey $AuditKey
     $stored = Get-ItemProperty -Path $AuditKey -ErrorAction SilentlyContinue
     $before = Get-AuditPolicyBits
     foreach ($want in $AuditWanted) {
@@ -267,7 +273,7 @@ function Install-AuditPolicy {
     if ($cmd -eq 1) {
         Write-Log "Audit: $CmdLineValue already 1; unchanged."
     } else {
-        New-Item -Path $CmdLineKey -Force | Out-Null
+        Initialize-RegistryKey $CmdLineKey
         Set-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -Value 1 -Type DWord
         if (-not ($stored -and $stored.PSObject.Properties[$CmdLineValue])) {
             Set-ItemProperty -Path $AuditKey -Name $CmdLineValue -Value $cmd -Type DWord
@@ -330,7 +336,7 @@ function Install-Sysmon {
         $bin = Get-SysmonBinary
         & $bin -accepteula -i $Baseline | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Sysmon install exit $LASTEXITCODE" }
-        New-Item -Path $StateKey -Force | Out-Null
+        Initialize-RegistryKey $StateKey
         Set-ItemProperty -Path $StateKey -Name 'SysmonInstalledByVindex' -Value 1 -Type DWord
         Set-ItemProperty -Path $StateKey -Name 'SysmonBinary' -Value $bin
         Write-Log "Installed Sysmon ($([IO.Path]::GetFileName($bin))) with sysmon-baseline.xml."
