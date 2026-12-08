@@ -40,7 +40,14 @@ MANIFEST="vindex-agent-${VERSION}-${REVISION}-checksums.json"
 VERIFY_PY="$HERE/verify_pe_and_msi.py"
 TRUST_CHECKS="${IMAGE_TRUST_CHECKS:-1}"
 TSA_URL="${VINDEX_SIGN_TSA:-http://timestamp.digicert.com}"
-GIT_COMMIT="$(git -C "$REPO" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+# The checksums manifest names the commit the artefacts were built from, so the
+# tree must be exactly that commit: refuse uncommitted or untracked changes.
+if [[ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]]; then
+    echo "refusing to build: $REPO has uncommitted changes; commit them first" >&2
+    git -C "$REPO" status --short >&2
+    exit 1
+fi
+GIT_COMMIT="$(git -C "$REPO" rev-parse --short=12 HEAD)"
 
 # 1. Cross-compile (upstream builder: mingw-w64 in Docker).
 if [[ "${SKIP_COMPILE:-0}" != "1" || ! -f "$WORK/$ZIP" ]]; then
