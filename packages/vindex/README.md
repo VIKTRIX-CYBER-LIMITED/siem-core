@@ -133,7 +133,8 @@ How it behaves:
 - **Multiple managers.** A new address list replaces all `<server>` blocks; each new block is
   cloned from the first old one.
 - **Enrolment.** Without `VINDEX_REGISTRATION_SERVER`, an existing enrolment `manager_address`
-  follows the first new manager address. An enrolment port is written only when it is given.
+  follows the first new manager address. An enrolment port is written only when it is given
+  (a code-driven move always gives one; see Ports above).
 - **Restart.** On an upgrade the service restarts as usual. On a re-run of the same version, a
   running `VindexSvc` is restarted.
 - **Fresh install.** The flag is not needed: the fresh-install action already writes these values.
