@@ -204,3 +204,322 @@ Function DecodeInstallCode()
     Session.Property("VINDEX_CODE_VALID") = "1"
     Session.Property("VINDEX_CODE_ERROR") = ""
 End Function
+
+' ---------------------------------------------------------------------------------------------
+' VINDEX_RECONFIGURE=1: move an installed agent to another manager address or port.
+'
+' An upgrade never rewrites ossec.conf (the upstream config action runs on a fresh install only,
+' and ossec.conf is NeverOverwrite/Permanent). With VINDEX_RECONFIGURE=1 on an upgrade or on a
+' re-run of the installed version, these actions rewrite only <client><server> address, port and
+' protocol and <client><enrollment> manager_address and port, from VINDEX_MANAGER,
+' VINDEX_MANAGER_PORT, VINDEX_PROTOCOL, VINDEX_REGISTRATION_SERVER, VINDEX_REGISTRATION_PORT or
+' the INSTALL_CODE fields m, p, r, rp. client.keys and every other line of ossec.conf are kept.
+' ---------------------------------------------------------------------------------------------
+
+Private Function CleanProp(ByVal name)
+    CleanProp = Trim(Replace(Session.Property(name), Chr(34), ""))
+End Function
+
+Private Function ValidPort(ByVal v)
+    ValidPort = False
+    If SafeValue("p", v) Then ValidPort = (CDbl(v) >= 1 And CDbl(v) <= 65535)
+End Function
+
+Private Function ValidProtocol(ByVal v)
+    Dim re
+    Set re = New RegExp
+    re.IgnoreCase = True
+    re.Pattern = "^(tcp|udp)(,(tcp|udp))*$"
+    ValidProtocol = re.Test(v)
+End Function
+
+' Immediate: validate the target values before anything on the machine changes, then hand them to
+' the deferred and rollback actions. Fails the install (nothing changed yet) on any invalid value.
+Function PrepareReconfigure()
+    Dim m, p, proto, r, rp, home, stamp, bad
+    PrepareReconfigure = ERROR_SUCCESS
+    m = CleanProp("VINDEX_MANAGER")
+    p = CleanProp("VINDEX_MANAGER_PORT")
+    proto = CleanProp("VINDEX_PROTOCOL")
+    r = CleanProp("VINDEX_REGISTRATION_SERVER")
+    rp = CleanProp("VINDEX_REGISTRATION_PORT")
+    bad = ""
+    If m <> "" And Not SafeValue("m", m) Then bad = "VINDEX_MANAGER"
+    If p <> "" And Not ValidPort(p) Then bad = "VINDEX_MANAGER_PORT"
+    If proto <> "" And Not ValidProtocol(proto) Then bad = "VINDEX_PROTOCOL"
+    If r <> "" And Not SafeValue("r", r) Then bad = "VINDEX_REGISTRATION_SERVER"
+    If rp <> "" And Not ValidPort(rp) Then bad = "VINDEX_REGISTRATION_PORT"
+    If bad <> "" Then
+        LogInfo "VINDEX_RECONFIGURE: " & bad & " is not a valid host name, address list, port or protocol."
+        PrepareReconfigure = ERROR_INSTALL_FAILURE
+        Exit Function
+    End If
+    If m = "" And p = "" And proto = "" And r = "" And rp = "" Then
+        LogInfo "VINDEX_RECONFIGURE=1 needs VINDEX_MANAGER, VINDEX_MANAGER_PORT, VINDEX_REGISTRATION_SERVER, VINDEX_REGISTRATION_PORT or an INSTALL_CODE."
+        PrepareReconfigure = ERROR_INSTALL_FAILURE
+        Exit Function
+    End If
+    home = Session.Property("APPLICATIONFOLDER")
+    If Right(home, 1) <> "\" Then home = home & "\"
+    ' The backup name ends in ossec.conf so SetWazuhPermissions keeps Authenticated Users off it.
+    stamp = Year(Now) & Right("0" & Month(Now), 2) & Right("0" & Day(Now), 2) & "T" & _
+        Right("0" & Hour(Now), 2) & Right("0" & Minute(Now), 2) & Right("0" & Second(Now), 2)
+    Session.Property("VindexReconfigure") = home & "/+/" & m & "/+/" & p & "/+/" & proto & "/+/" & r & "/+/" & rp & _
+        "/+/vindex-reconfigure-" & stamp & "-ossec.conf"
+    Session.Property("VindexReconfigureRollback") = home & "/+/vindex-reconfigure-" & stamp & "-ossec.conf"
+    LogInfo "VINDEX_RECONFIGURE: manager=" & m & " port=" & p & " protocol=" & proto & _
+        " enrolment=" & r & " enrolment port=" & rp
+End Function
+
+' Value of the first <tag> in body, or "".
+Private Function GetElement(ByVal body, ByVal tag)
+    Dim re, ms
+    Set re = New RegExp
+    re.Pattern = "<" & tag & ">\s*([^<]*?)\s*</" & tag & ">"
+    Set ms = re.Execute(body)
+    GetElement = ""
+    If ms.Count > 0 Then GetElement = ms(0).SubMatches(0)
+End Function
+
+' Sets <tag>value</tag> in a block body: replaces the first one, or appends one with indent.
+Private Function SetElement(ByVal body, ByVal tag, ByVal value, ByVal indent)
+    Dim re
+    Set re = New RegExp
+    re.Pattern = "<" & tag & ">[^<]*</" & tag & ">"
+    If re.Test(body) Then
+        SetElement = re.Replace(body, "<" & tag & ">" & value & "</" & tag & ">")
+    Else
+        re.Pattern = "(\s*)$"
+        SetElement = re.Replace(body, vbCrLf & indent & "<" & tag & ">" & value & "</" & tag & ">$1")
+    End If
+End Function
+
+' Leading spaces of the first element in a block body (the indent for new child elements).
+Private Function ChildIndent(ByVal body, ByVal fallback)
+    Dim re, ms
+    Set re = New RegExp
+    re.Pattern = "\n([ \t]*)<"
+    Set ms = re.Execute(body)
+    ChildIndent = fallback
+    If ms.Count > 0 Then ChildIndent = ms(0).SubMatches(0)
+End Function
+
+' One-line description of the client section's servers and enrolment, for the log.
+Private Function DescribeClient(ByVal client)
+    Dim re, ms, i, out, body
+    Set re = New RegExp
+    re.Global = True
+    re.Pattern = "<server>([\s\S]*?)</server>"
+    Set ms = re.Execute(client)
+    out = "servers"
+    For i = 0 To ms.Count - 1
+        body = ms(i).SubMatches(0)
+        out = out & " " & GetElement(body, "address") & ":" & GetElement(body, "port") & "/" & GetElement(body, "protocol")
+    Next
+    re.Global = False
+    re.Pattern = "<enrollment>([\s\S]*?)</enrollment>"
+    Set ms = re.Execute(client)
+    If ms.Count > 0 Then
+        body = ms(0).SubMatches(0)
+        out = out & "; enrolment " & GetElement(body, "manager_address") & ":" & GetElement(body, "port")
+    Else
+        out = out & "; no enrolment block"
+    End If
+    DescribeClient = out
+End Function
+
+' Pure text rewrite (no Session, no files) so it can be tested outside an MSI. Values must already
+' be validated. Returns the new ossec.conf text; summary receives "old -> new".
+Function RewriteClientSection(ByVal conf, ByVal m, ByVal p, ByVal proto, ByVal r, ByVal rp, ByRef summary)
+    Dim re, ms, client, cStart, servers, template, indent, srvIndent, addrs, protos, i, body
+    Dim blocks, enrol, ebody, regServer, newClient, k
+    Set re = New RegExp
+    re.Pattern = "<client>[\s\S]*?</client>"
+    Set ms = re.Execute(conf)
+    If ms.Count = 0 Then Err.Raise vbObjectError + 20, "Vindex", "ossec.conf has no <client> section"
+    client = ms(0).Value
+    cStart = ms(0).FirstIndex
+    newClient = client
+
+    re.Global = True
+    re.Pattern = "<server>([\s\S]*?)</server>"
+    Set servers = re.Execute(client)
+    If servers.Count = 0 Then Err.Raise vbObjectError + 21, "Vindex", "ossec.conf <client> has no <server> block"
+    template = servers(0).SubMatches(0)
+    indent = ChildIndent(template, "      ")
+    re.Global = False
+    re.Pattern = "([ \t]*)$"
+    srvIndent = re.Execute(Left(client, servers(0).FirstIndex))(0).SubMatches(0)
+    If proto <> "" Then protos = Split(LCase(proto), ",")
+
+    If m <> "" Then
+        ' New address list: one block per address, cloned from the first block (keeps any other
+        ' child elements such as max_retries), replacing all existing <server> blocks.
+        addrs = Split(m, ",")
+        blocks = ""
+        For i = 0 To UBound(addrs)
+            body = SetElement(template, "address", Trim(addrs(i)), indent)
+            If p <> "" Then body = SetElement(body, "port", p, indent)
+            If proto <> "" Then
+                If i <= UBound(protos) Then
+                    body = SetElement(body, "protocol", protos(i), indent)
+                Else
+                    body = SetElement(body, "protocol", protos(UBound(protos)), indent)
+                End If
+            End If
+            If i > 0 Then blocks = blocks & vbCrLf & srvIndent
+            blocks = blocks & "<server>" & body & "</server>"
+        Next
+        newClient = Left(client, servers(0).FirstIndex) & Chr(1) & _
+            Mid(client, servers(0).FirstIndex + servers(0).Length + 1)
+        re.Global = True
+        re.Pattern = "\s*<server>[\s\S]*?</server>"
+        newClient = re.Replace(newClient, "")
+        re.Global = False
+        newClient = Replace(newClient, Chr(1), blocks)
+    Else
+        ' Same addresses: set port/protocol in every block, last match first so offsets hold.
+        For k = servers.Count - 1 To 0 Step -1
+            body = servers(k).SubMatches(0)
+            If p <> "" Then body = SetElement(body, "port", p, indent)
+            If proto <> "" Then
+                If k <= UBound(protos) Then
+                    body = SetElement(body, "protocol", protos(k), indent)
+                Else
+                    body = SetElement(body, "protocol", protos(UBound(protos)), indent)
+                End If
+            End If
+            newClient = Left(newClient, servers(k).FirstIndex) & "<server>" & body & "</server>" & _
+                Mid(newClient, servers(k).FirstIndex + servers(k).Length + 1)
+        Next
+    End If
+
+    ' Enrolment: an explicit server or port is always written; without an explicit server, an
+    ' existing manager_address follows the first new manager address (else re-enrolment would go
+    ' to the old manager). With no <enrollment> block the agent enrols against the server address.
+    regServer = r
+    re.Pattern = "<enrollment>([\s\S]*?)</enrollment>"
+    Set enrol = re.Execute(newClient)
+    If enrol.Count > 0 Then
+        ebody = enrol(0).SubMatches(0)
+        If regServer = "" And m <> "" And GetElement(ebody, "manager_address") <> "" Then
+            addrs = Split(m, ",")
+            regServer = Trim(addrs(0))
+        End If
+        If regServer <> "" Then ebody = SetElement(ebody, "manager_address", regServer, ChildIndent(ebody, indent))
+        If rp <> "" Then ebody = SetElement(ebody, "port", rp, ChildIndent(ebody, indent))
+        newClient = Left(newClient, enrol(0).FirstIndex) & "<enrollment>" & ebody & "</enrollment>" & _
+            Mid(newClient, enrol(0).FirstIndex + enrol(0).Length + 1)
+    ElseIf r <> "" Or rp <> "" Then
+        ebody = vbCrLf & indent & "<enabled>yes</enabled>"
+        If r <> "" Then ebody = ebody & vbCrLf & indent & "<manager_address>" & r & "</manager_address>"
+        If rp <> "" Then ebody = ebody & vbCrLf & indent & "<port>" & rp & "</port>"
+        ebody = srvIndent & "<enrollment>" & ebody & vbCrLf & srvIndent & "</enrollment>" & vbCrLf
+        re.Pattern = "([ \t]*)</client>$"
+        newClient = re.Replace(newClient, ebody & "$1</client>")
+    End If
+
+    summary = DescribeClient(client) & " -> " & DescribeClient(newClient)
+    RewriteClientSection = Left(conf, cStart) & newClient & Mid(conf, cStart + Len(client) + 1)
+End Function
+
+' Appends one line to <install dir>\vindex\setup.log, the endpoint setup script's log.
+Private Sub SetupLog(ByVal home, ByVal msg)
+    Dim fso, f, t, stamp
+    On Error Resume Next
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If Not fso.FolderExists(home & "vindex") Then fso.CreateFolder home & "vindex"
+    t = UnixNowUtc()
+    If t >= 0 Then
+        t = DateAdd("s", t, DateSerial(1970, 1, 1))
+        stamp = Year(t) & "-" & Right("0" & Month(t), 2) & "-" & Right("0" & Day(t), 2) & " " & _
+            Right("0" & Hour(t), 2) & ":" & Right("0" & Minute(t), 2) & ":" & Right("0" & Second(t), 2) & "Z"
+    Else
+        stamp = CStr(Now)
+    End If
+    Set f = fso.OpenTextFile(home & "vindex\setup.log", 8, True)
+    f.WriteLine stamp & " " & msg
+    f.Close
+    On Error GoTo 0
+End Sub
+
+' Deferred, as SYSTEM, after InstallFiles (the agent service is stopped during an upgrade).
+Function ReconfigureOssecConf()
+    Dim args, home, conf, backup, fso, f, text, newText, summary, errMsg
+    ReconfigureOssecConf = ERROR_SUCCESS
+    args = Split(Session.Property("CustomActionData"), "/+/")
+    home = args(0)
+    conf = home & "ossec.conf"
+    backup = home & args(6)
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    On Error Resume Next
+    Set f = fso.OpenTextFile(conf, 1)
+    text = f.ReadAll
+    f.Close
+    newText = RewriteClientSection(text, args(1), args(2), args(3), args(4), args(5), summary)
+    If Err.Number <> 0 Then
+        errMsg = Err.Description
+        Err.Clear
+        On Error GoTo 0
+        SetupLog home, "VINDEX_RECONFIGURE failed, ossec.conf unchanged: " & errMsg
+        LogInfo "VINDEX_RECONFIGURE failed, ossec.conf unchanged: " & errMsg
+        ReconfigureOssecConf = ERROR_INSTALL_FAILURE
+        Exit Function
+    End If
+    If newText = text Then
+        On Error GoTo 0
+        SetupLog home, "VINDEX_RECONFIGURE: ossec.conf already has these values; unchanged (" & summary & ")."
+        Exit Function
+    End If
+    fso.CopyFile conf, backup, True
+    If Err.Number = 0 Then
+        Set f = fso.OpenTextFile(conf, 2)
+        f.Write newText
+        f.Close
+    End If
+    If Err.Number <> 0 Then
+        errMsg = Err.Description
+        Err.Clear
+        On Error GoTo 0
+        SetupLog home, "VINDEX_RECONFIGURE failed writing ossec.conf: " & errMsg
+        LogInfo "VINDEX_RECONFIGURE failed writing ossec.conf: " & errMsg
+        ReconfigureOssecConf = ERROR_INSTALL_FAILURE
+        Exit Function
+    End If
+    On Error GoTo 0
+    SetupLog home, "VINDEX_RECONFIGURE: " & summary & "; client.keys kept; backup " & backup
+    LogInfo "VINDEX_RECONFIGURE: " & summary
+End Function
+
+' Rollback of ReconfigureOssecConf: put the backup back if one was made.
+Function RollbackReconfigure()
+    Dim args, home, fso
+    RollbackReconfigure = ERROR_SUCCESS
+    On Error Resume Next
+    args = Split(Session.Property("CustomActionData"), "/+/")
+    home = args(0)
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If fso.FileExists(home & args(1)) Then
+        fso.CopyFile home & args(1), home & "ossec.conf", True
+        SetupLog home, "VINDEX_RECONFIGURE rolled back: ossec.conf restored from " & args(1)
+    End If
+    On Error GoTo 0
+End Function
+
+' Commit, on a re-run of the installed version only: the running agent re-reads ossec.conf.
+Function RestartAgent()
+    Dim sh, ex, attempt, out
+    RestartAgent = ERROR_SUCCESS
+    On Error Resume Next
+    Set sh = CreateObject("WScript.Shell")
+    sh.Run "NET STOP VindexSvc", 0, True
+    For attempt = 1 To 12
+        sh.Run "NET START VindexSvc", 0, True
+        Set ex = sh.Exec(sh.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\sc.exe query VindexSvc")
+        out = ex.StdOut.ReadAll()
+        If InStr(out, ": 4 ") > 0 Then Exit For
+        sh.Run "cmd /c ping -n 6 127.0.0.1 >nul", 0, True
+    Next
+    LogInfo "VINDEX_RECONFIGURE: VindexSvc restarted."
+    On Error GoTo 0
+End Function

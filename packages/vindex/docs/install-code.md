@@ -34,6 +34,13 @@ Unknown keys are ignored, so later fields stay backwards compatible. Any invalid
 whole code: values are written into `ossec.conf`, so the checks also block XML injection.
 Explicit installer parameters (`VINDEX_MANAGER=…`, `--manager …`) override fields from the code.
 
+**Windows upgrades.** On a fresh install the code shapes `ossec.conf`. On an upgrade of an
+installed agent, the code is decoded and validated, so an expired code still fails the upgrade,
+but `ossec.conf` is left alone unless `VINDEX_RECONFIGURE=1` is also given. With the flag, only
+`m`, `p`, `r` and `rp` are applied: the server address and port and the enrolment server and port.
+`g` and `k` change nothing on an agent that is already enrolled. See "Upgrading an installed
+Windows agent" in `../README.md`.
+
 ## Security notes for the issuing route
 
 - **The code is a bearer secret.** Show it once, only to tenant administrators. The portal

@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Vindex agent MSI post-install step: Sysmon, its log limits and the archive prune task.
+  Vindex agent MSI post-install step: Windows audit policy, Sysmon, its log limits and the
+  archive prune task.
 
 .DESCRIPTION
   Run by the MSI as SYSTEM (deferred, no impersonation) on install, upgrade and uninstall.
@@ -15,7 +16,14 @@
     as defence evasion (T1070.001).
   - Register the daily SYSTEM task 'Vindex Sysmon archive prune'. Sysmon has no quota for its
     FileDelete archive (C:\viktrix-sysmon); a full archive filled endpoint disks (#729, spec 843).
-  - Uninstall removes the task, and removes Sysmon only if this installer installed it.
+  - Audit policy (AUDIT_POLICY=apply, the default): turn on Process Creation success (4688) with
+    the command line, Other Object Access Events success (4698 scheduled-task creation) and Logon
+    success and failure (4624/4625). Subcategories are addressed by GUID, so this works on any
+    display language. Settings that are already on are left on; nothing is turned off; Filtering
+    Platform Connection and Packet Drop (5156/5157/5152) are never touched. The value found before
+    the first change is stored and restored on uninstall, only where this installer changed it.
+  - Uninstall removes the task, removes Sysmon only if this installer installed it, and puts back
+    any audit setting this installer changed.
 
   Every step writes to <install dir>\vindex\setup.log.
 #>
@@ -34,7 +42,10 @@ param(
     [string]$SysmonZip = '',
     [int]$SysmonArchiveRetentionDays = 14,
     [int]$SysmonArchiveMaxSizeMB = 2048,
-    [int]$SysmonLogMaxMB = 256
+    [int]$SysmonLogMaxMB = 256,
+    # apply (default) turns on the audit subcategories above; skip leaves audit policy alone
+    # (for example when a domain GPO manages advanced audit policy).
+    [string]$AuditPolicy = 'apply'
 )
 
 Set-StrictMode -Version Latest
@@ -54,10 +65,13 @@ $PruneTask = 'Vindex Sysmon archive prune'
 
 if ([string]::IsNullOrWhiteSpace($Sysmon)) { $Sysmon = 'install' }
 if ([string]::IsNullOrWhiteSpace($SysmonConfig)) { $SysmonConfig = 'keep' }
+if ([string]::IsNullOrWhiteSpace($AuditPolicy)) { $AuditPolicy = 'apply' }
 $Sysmon = $Sysmon.ToLowerInvariant()
 $SysmonConfig = $SysmonConfig.ToLowerInvariant()
+$AuditPolicy = $AuditPolicy.ToLowerInvariant()
 if ($Sysmon -notin @('install', 'required', 'skip')) { throw "SYSMON must be install, required or skip (got '$Sysmon')." }
 if ($SysmonConfig -notin @('keep', 'replace')) { throw "SYSMON_CONFIG must be keep or replace (got '$SysmonConfig')." }
+if ($AuditPolicy -notin @('apply', 'skip')) { throw "AUDIT_POLICY must be apply or skip (got '$AuditPolicy')." }
 
 New-Item -ItemType Directory -Force -Path $VindexDir | Out-Null
 
@@ -152,6 +166,152 @@ function Register-SysmonArchivePrune {
     Write-Log "Registered '$PruneTask' (keep $SysmonArchiveRetentionDays days, cap $SysmonArchiveMaxSizeMB MB)."
 }
 
+# Advanced audit subcategories, by GUID ([MS-GPAC] 2.2.1.2). Want: 1 = success, 2 = failure, 3 = both.
+# Filtering Platform Connection {0CCE9226-...} and Packet Drop {0CCE9225-...} are deliberately absent.
+$AuditKey = Join-Path $StateKey 'AuditPolicy'
+$AuditWanted = @(
+    @{ Name = 'Process Creation'; Guid = '{0CCE922B-69AE-11D9-BED3-505054503030}'; Want = 1 },
+    @{ Name = 'Other Object Access Events'; Guid = '{0CCE9227-69AE-11D9-BED3-505054503030}'; Want = 1 },
+    @{ Name = 'Logon'; Guid = '{0CCE9215-69AE-11D9-BED3-505054503030}'; Want = 3 }
+)
+$CmdLineKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit'
+$CmdLineValue = 'ProcessCreationIncludeCmdLine_Enabled'
+
+function Invoke-Auditpol([string[]]$Arguments, [switch]$AllowFailure) {
+    # Windows PowerShell 5.1 turns native stderr into a terminating error under 'Stop'.
+    $ErrorActionPreference = 'Continue'
+    $out = & (Join-Path $env:windir 'System32\auditpol.exe') @Arguments 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0 -and -not $AllowFailure) {
+        throw "auditpol $($Arguments -join ' ') exit ${LASTEXITCODE}: $($out -join ' ')"
+    }
+    return @($out)
+}
+
+function Get-AuditPolicyBits {
+    # System audit policy as success(1)/failure(2) bits per subcategory GUID. The CSV that
+    # auditpol /backup writes carries a numeric Setting Value, unlike the localized text of
+    # auditpol /get. Rows whose Policy Target differs from the system row are per-user policy.
+    $file = Join-Path $env:TEMP ('vindex-auditpol-' + [guid]::NewGuid().ToString('N') + '.csv')
+    $header = 'Machine', 'Target', 'Subcategory', 'Guid', 'Inclusion', 'Exclusion', 'Value'
+    $bits = @{}
+    try {
+        Invoke-Auditpol @('/backup', "/file:$file") | Out-Null
+        $rows = @(Get-Content -LiteralPath $file | Select-Object -Skip 1 | Where-Object { $_ } |
+            ConvertFrom-Csv -Header $header)
+        foreach ($want in $AuditWanted) {
+            $sys = Invoke-Auditpol @('/get', "/subcategory:$($want.Guid)", '/r') -AllowFailure |
+                Where-Object { $_ -match [regex]::Escape($want.Guid) } |
+                ConvertFrom-Csv -Header $header | Select-Object -First 1
+            $row = $rows | Where-Object { $_.Guid -eq $want.Guid -and (-not $sys -or $_.Target -eq $sys.Target) } |
+                Select-Object -First 1
+            $value = 0
+            if ($row -and [int]::TryParse([string]$row.Value, [ref]$value)) {
+                # 1 success, 2 failure, 3 both; 0 or 4 mean no auditing.
+                $bits[$want.Guid] = $value -band 3
+            } else {
+                Write-Log "Audit: no Setting Value for $($want.Name) in auditpol /backup (system row: '$(if ($sys) { $sys.Inclusion })')."
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+    return $bits
+}
+
+function Format-AuditBits([object]$Bits) {
+    if ($null -eq $Bits) { return 'unknown' }
+    switch ([int]$Bits) { 0 { 'none' } 1 { 'success' } 2 { 'failure' } 3 { 'success+failure' } }
+}
+
+function Set-AuditBits([string]$Guid, [int]$Bits) {
+    $s = if ($Bits -band 1) { 'enable' } else { 'disable' }
+    $f = if ($Bits -band 2) { 'enable' } else { 'disable' }
+    Invoke-Auditpol @('/set', "/subcategory:$Guid", "/success:$s", "/failure:$f") | Out-Null
+}
+
+function Get-CmdLineSetting {
+    $item = Get-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -ErrorAction SilentlyContinue
+    if ($item) { return [int]$item.$CmdLineValue }
+    return -1  # absent
+}
+
+function Install-AuditPolicy {
+    if ($AuditPolicy -eq 'skip') { Write-Log 'AUDIT_POLICY=skip: audit policy not touched.'; return }
+    New-Item -Path $AuditKey -Force | Out-Null
+    $stored = Get-ItemProperty -Path $AuditKey -ErrorAction SilentlyContinue
+    $before = Get-AuditPolicyBits
+    foreach ($want in $AuditWanted) {
+        if (-not $before.ContainsKey($want.Guid)) {
+            # Unknown prior state: turn the bits on, but record nothing, so uninstall never guesses.
+            Write-Log "Audit: $($want.Name) prior state unreadable; enabling without recording it."
+            $setArgs = @('/set', "/subcategory:$($want.Guid)", '/success:enable')
+            if ($want.Want -band 2) { $setArgs += '/failure:enable' }
+            Invoke-Auditpol $setArgs | Out-Null
+            continue
+        }
+        $old = [int]$before[$want.Guid]
+        $new = $old -bor $want.Want
+        if ($new -eq $old) {
+            Write-Log "Audit: $($want.Name) already $(Format-AuditBits $old); unchanged."
+            continue
+        }
+        Set-AuditBits $want.Guid $new
+        # Keep the value found before the FIRST change; a later upgrade must not overwrite it.
+        if (-not ($stored -and $stored.PSObject.Properties[$want.Guid])) {
+            Set-ItemProperty -Path $AuditKey -Name $want.Guid -Value $old -Type DWord
+        }
+        Set-ItemProperty -Path $AuditKey -Name ($want.Guid + '.Applied') -Value $new -Type DWord
+        Write-Log "Audit: $($want.Name) $(Format-AuditBits $old) -> $(Format-AuditBits $new)."
+    }
+    $cmd = Get-CmdLineSetting
+    if ($cmd -eq 1) {
+        Write-Log "Audit: $CmdLineValue already 1; unchanged."
+    } else {
+        New-Item -Path $CmdLineKey -Force | Out-Null
+        Set-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -Value 1 -Type DWord
+        if (-not ($stored -and $stored.PSObject.Properties[$CmdLineValue])) {
+            Set-ItemProperty -Path $AuditKey -Name $CmdLineValue -Value $cmd -Type DWord
+        }
+        Write-Log "Audit: $CmdLineValue $(if ($cmd -lt 0) { 'absent' } else { $cmd }) -> 1."
+    }
+    $after = Get-AuditPolicyBits
+    $summary = ($AuditWanted | ForEach-Object {
+            '{0}: {1} -> {2}' -f $_.Name, (Format-AuditBits $before[$_.Guid]), (Format-AuditBits $after[$_.Guid])
+        }) -join '; '
+    Write-Log "Audit policy before/after: $summary"
+}
+
+function Restore-AuditPolicy {
+    # Puts back only what this installer changed, and only while the setting still holds the value
+    # the installer applied (a GPO or an administrator may have changed it since).
+    $stored = Get-ItemProperty -Path $AuditKey -ErrorAction SilentlyContinue
+    if (-not $stored) { Write-Log 'Audit: no audit change recorded by Vindex; audit policy left as is.'; return }
+    $now = Get-AuditPolicyBits
+    foreach ($want in $AuditWanted) {
+        if (-not $stored.PSObject.Properties[$want.Guid]) { continue }
+        $prior = [int]$stored.($want.Guid)
+        $applied = if ($stored.PSObject.Properties[$want.Guid + '.Applied']) { [int]$stored.($want.Guid + '.Applied') } else { -1 }
+        if ($now.ContainsKey($want.Guid) -and [int]$now[$want.Guid] -ne $applied) {
+            Write-Log "Audit: $($want.Name) is now $(Format-AuditBits $now[$want.Guid]), not what Vindex set; left as is."
+            continue
+        }
+        Set-AuditBits $want.Guid $prior
+        Write-Log "Audit: $($want.Name) restored to $(Format-AuditBits $prior)."
+    }
+    if ($stored.PSObject.Properties[$CmdLineValue]) {
+        $prior = [int]$stored.$CmdLineValue
+        if ((Get-CmdLineSetting) -ne 1) {
+            Write-Log "Audit: $CmdLineValue changed since install; left as is."
+        } elseif ($prior -lt 0) {
+            Remove-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -ErrorAction SilentlyContinue
+            Write-Log "Audit: $CmdLineValue removed (it was absent before Vindex)."
+        } else {
+            Set-ItemProperty -Path $CmdLineKey -Name $CmdLineValue -Value $prior -Type DWord
+            Write-Log "Audit: $CmdLineValue restored to $prior."
+        }
+    }
+}
+
 function Install-Sysmon {
     if ($Sysmon -eq 'skip') { Write-Log 'SYSMON=skip: Sysmon not touched.'; return }
     if (-not (Test-Path -LiteralPath $Baseline)) { throw "Sysmon baseline missing: $Baseline" }
@@ -180,6 +340,7 @@ function Install-Sysmon {
 }
 
 function Uninstall-Vindex {
+    try { Restore-AuditPolicy } catch { Write-Log "ERROR: audit policy restore: $($_.Exception.Message)" }
     Unregister-ScheduledTask -TaskName $PruneTask -Confirm:$false -ErrorAction SilentlyContinue
     Write-Log "Removed '$PruneTask'."
     $state = Get-ItemProperty -Path $StateKey -ErrorAction SilentlyContinue
@@ -200,8 +361,12 @@ function Uninstall-Vindex {
 }
 
 try {
-    Write-Log "vindex-endpoint-setup $Mode (SYSMON=$Sysmon, SYSMON_CONFIG=$SysmonConfig)"
-    if ($Mode -eq 'install') { Install-Sysmon } else { Uninstall-Vindex }
+    Write-Log "vindex-endpoint-setup $Mode (SYSMON=$Sysmon, SYSMON_CONFIG=$SysmonConfig, AUDIT_POLICY=$AuditPolicy)"
+    if ($Mode -eq 'install') {
+        # Audit policy is independent of Sysmon: SYSMON=skip or a Sysmon failure must not skip it.
+        try { Install-AuditPolicy } catch { Write-Log "ERROR: audit policy: $($_.Exception.Message) (agent install continues)." }
+        Install-Sysmon
+    } else { Uninstall-Vindex }
     exit 0
 } catch {
     Write-Log "ERROR: $($_.Exception.Message)"

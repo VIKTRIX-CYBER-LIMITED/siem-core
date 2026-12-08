@@ -12,9 +12,9 @@ next branch is cut when the manager is upgraded.
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| Package | `vindex-agent-4.14.9-4.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
+| Package | `vindex-agent-4.14.9-5.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
 | Enrolment | `INSTALL_CODE=` or install-code page | `install.sh --code` or `vindex-agent enrol` | `vindex-agent enrol` |
-| Telemetry extras | Sysmon with `sysmon-baseline.xml` | auditd + `50-soc-audit.rules`, audit.log collected | none (unified logs from the agent) |
+| Telemetry extras | Sysmon with `sysmon-baseline.xml`; audit policy for 4688 (with command line), 4698 and 4624/4625 | auditd + `50-soc-audit.rules`, audit.log collected | none (unified logs from the agent) |
 | SOC response scripts | `soc-block-ip*`, `soc-hash-file`, `soc-investigate-ip` | `soc-block-ip` | none |
 | Housekeeping | `Vindex Sysmon archive prune` task; Sysmon log capped at 256 MB, overwriting | none | none |
 
@@ -54,9 +54,14 @@ packages/vindex/macos/build-macos-pkg.sh <upstream> ~/build/dist
   debug symbols, strips compiled PEs with `i686-w64-mingw32-strip --strip-unneeded` (shrinking the
   MSI from ~38 MB to ~6–8 MB while verifying `DllCharacteristics`, non-debug sections, Export
   Directory, and `.rsrc` integrity), optionally runs external host Authenticode signing hooks outside
-  Docker/Wine, packs `vindex-agent-4.14.9-4-win-debug-symbols.tar.xz` indexed by both stripped and
+  Docker/Wine, packs `vindex-agent-4.14.9-<rev>-win-debug-symbols.tar.xz` indexed by both stripped and
   final post-signing `shipped_sha256`, then links the MSI with WiX 3.14 under Wine
   (`windows/msi-builder`, `embed_cab.py`) and enforces the MSI table leak/sequence gate.
+  - **Rebuilding without C changes:** `SKIP_COMPILE=1` reuses
+    `<work>/vindex-agent-4.14.9-<rev>-win-compiled.zip`, and the MSI is linked from the sources
+    *inside that zip*. Copy the previous revision's zip under the new name and refresh every changed
+    installer file in it (`src/win32/wazuh-installer.wxs`, `packages/vindex/windows/*.ps1|*.vbs`,
+    `packages/vindex/common/sysmon/sysmon-baseline.xml`), or the MSI ships the old scripts.
   - **Upgrade & rollback notes:** Close `services.msc` before upgrading or rolling back between `-1`
     (`WazuhSvc`) and `-2` (`VindexSvc`) to avoid SCM `ERROR_SERVICE_MARKED_FOR_DELETE` (1072) handle
     locks. Because the already-shipped `-1` MSI's `CheckSvcRunning` only queries `OssecSvc` and
@@ -74,6 +79,79 @@ packages/vindex/macos/build-macos-pkg.sh <upstream> ~/build/dist
 - **macOS:** wraps the official signed component in a Vindex product archive and adds
   `/usr/local/bin/vindex-agent`. Set `VINDEX_INSTALLER_IDENTITY` and `VINDEX_NOTARY_PROFILE` to
   sign and notarise.
+
+## Upgrading an installed Windows agent
+
+**What an upgrade keeps.** Every Vindex MSI has the same `UpgradeCode`, so running a newer MSI
+is a major upgrade in place: the old product is removed and the new one installed in one
+transaction, without a reboot.
+- `client.keys` (the agent ID and key) is never an MSI component, and the remove-all cleanup is
+  skipped during an upgrade, so it stays.
+- `ossec.conf` is `NeverOverwrite`/`Permanent`, so it stays byte for byte. The upstream `config`
+  action, which writes the manager, ports and enrolment block from `VINDEX_*`/`INSTALL_CODE`,
+  runs **only on a fresh install** (`NOT WIX_UPGRADE_DETECTED`). On an upgrade those properties are
+  ignored, though an `INSTALL_CODE` is still decoded and an expired or invalid code fails the
+  upgrade.
+- The agent group lives on the manager with the agent ID, so it is kept too.
+- `VindexSvc` is started again at the end only if it was running before.
+- The endpoint setup step (audit policy, Sysmon, prune task) runs on every install and upgrade.
+
+```powershell
+# Plain in-place upgrade (keeps agent ID, key, group and ossec.conf)
+msiexec /i vindex-agent-4.14.9-5.msi /qn /l*v C:\Windows\Temp\vindex-upgrade.log
+# Also replace an existing Sysmon config with the bundled baseline
+msiexec /i vindex-agent-4.14.9-5.msi SYSMON_CONFIG=replace /qn /l*v C:\Windows\Temp\vindex-upgrade.log
+```
+
+**Moving an agent to another manager or port: `VINDEX_RECONFIGURE=1`.** This applies on an upgrade
+or on a re-run of the installed version (`msiexec /i` of the same MSI). It rewrites only these
+parts of the existing `ossec.conf`, keeping `client.keys` and every other line:
+- `<client><server>` `address`, `port` and `protocol`;
+- `<client><enrollment>` `manager_address` and `port`.
+
+The values come from `VINDEX_MANAGER`, `VINDEX_MANAGER_PORT`, `VINDEX_PROTOCOL`,
+`VINDEX_REGISTRATION_SERVER` and `VINDEX_REGISTRATION_PORT`, or from the `INSTALL_CODE` fields
+`m`, `p`, `r` and `rp`. Explicit properties win.
+
+How it behaves:
+- **Validation.** Values pass the install-code checks (no XML metacharacters; ports 1 to 65535;
+  protocol `tcp` or `udp`) before anything changes. An invalid value, or the flag with no value,
+  fails the install with nothing changed.
+- **Backup.** `ossec.conf` is first copied to `vindex-reconfigure-<timestamp>-ossec.conf` in the
+  install folder. The change is logged in `vindex\setup.log` as old → new servers and enrolment.
+  If the install fails afterwards, a rollback action restores the backup.
+- **Multiple managers.** A new address list replaces all `<server>` blocks; each new block is
+  cloned from the first old one.
+- **Enrolment.** Without `VINDEX_REGISTRATION_SERVER`, an existing enrolment `manager_address`
+  follows the first new manager address. An enrolment port is written only when it is given.
+- **Restart.** On an upgrade the service restarts as usual. On a re-run of the same version, a
+  running `VindexSvc` is restarted.
+- **Fresh install.** The flag is not needed: the fresh-install action already writes these values.
+
+```powershell
+# Upgrade and move to a second on-prem Vindex VM behind the same public address
+# (WAN 1524 -> VM:1514 agent traffic, WAN 1525 -> VM:1515 enrolment)
+msiexec /i vindex-agent-4.14.9-5.msi VINDEX_RECONFIGURE=1 VINDEX_MANAGER=agent.example.com VINDEX_MANAGER_PORT=1524 VINDEX_REGISTRATION_SERVER=agent.example.com VINDEX_REGISTRATION_PORT=1525 /qn /l*v C:\Windows\Temp\vindex-move.log
+```
+
+A different manager does not know this agent's key. Unless the agent's `client.keys` entry is
+imported on the new manager (same ID, name and key), the new manager refuses the agent. With an
+enrolment block, the agent then enrols again, gets a new ID on the new manager, and replaces
+`client.keys`. That is why the enrolment port must point at the new VM (1525 above). Without it,
+re-enrolment goes to port 1515 on the shared public address, which is the old VM.
+
+**Rollback** to an older revision: `msiexec /i vindex-agent-4.14.9-4.msi /qn` (downgrades are
+allowed). The downgrade keeps:
+- `client.keys`;
+- a reconfigured `ossec.conf` (restore the `vindex-reconfigure-*-ossec.conf` backup by hand if
+  needed);
+- the audit policy that -5 set.
+
+The -4 uninstaller does not know the stored audit values and deletes them without restoring them.
+
+**Manager-pushed upgrades (WPK)** install the upstream Wazuh agent and undo the branding, the
+audit policy step and Sysmon housekeeping. Upgrade with the MSI unless a Vindex WPK is built
+(`packages/wpk`).
 
 ## Hosting in the bucket
 
@@ -154,6 +232,24 @@ agent/latest/install.sh                          (copy of the current release's 
   `VINDEX_REGISTRATION_PORT`, `VINDEX_REGISTRATION_PASSWORD`, `VINDEX_AGENT_NAME`,
   `VINDEX_MANAGER_PORT`, `VINDEX_PROTOCOL`
 - `SYSMON` (`install` | `required` | `skip`), `SYSMON_CONFIG` (`keep` | `replace`), `SYSMON_ZIP`
+- `AUDIT_POLICY` (`apply` | `skip`): see below
+- `VINDEX_RECONFIGURE=1`: on an upgrade or re-run, point the existing `ossec.conf` at the given
+  manager and ports (see "Upgrading an installed Windows agent")
+
+**Audit policy (`AUDIT_POLICY=apply`, the default; every install and upgrade).** `auditpol`
+addresses each subcategory by GUID, so this works in any display language. It turns on:
+- Process Creation success (4688), plus
+  `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit\ProcessCreationIncludeCmdLine_Enabled=1`;
+- Other Object Access Events success (4698 scheduled-task creation);
+- Logon success and failure (4624/4625).
+
+It never turns a setting off. It neither enables nor changes Filtering Platform Connection or
+Packet Drop (5156/5157/5152). The before and after state goes to `setup.log`. The value found
+before the first change is stored under `HKLM\SOFTWARE\Viktrix\Vindex\AuditPolicy`. Uninstall
+restores only the settings this installer changed, and only while they still hold the value it set.
+
+A domain GPO that configures advanced audit policy wins at the next policy refresh. Use
+`AUDIT_POLICY=skip` there and set these subcategories in the GPO.
 
 A fresh install with a manager (`INSTALL_CODE`, `VINDEX_MANAGER` or `ADDRESS`) starts `VindexSvc`
 when it finishes, so the agent enrols without a reboot. Without a manager the service stays stopped

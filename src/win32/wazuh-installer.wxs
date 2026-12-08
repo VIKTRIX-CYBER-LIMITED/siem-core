@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
-    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9.4" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
+    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9.5" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
         <Package Description="Vindex Agent connects this device to the Vindex security console: log analysis, file integrity monitoring, intrusion detection, Sysmon telemetry and policy monitoring. Based on the Wazuh agent (GPLv2)." Comments="vindex-agent" InstallerVersion="200" Compressed="yes" />
         <Media Id="1" Cabinet="simple.cab" EmbedCab="yes" CompressionLevel="high" />
 
@@ -32,6 +32,10 @@
         <Property Id="SYSMON" Secure="yes" Value="install"/>
         <Property Id="SYSMON_CONFIG" Secure="yes" Value="keep"/>
         <Property Id="SYSMON_ZIP" Secure="yes"/>
+        <!-- Vindex: Windows audit policy for process creation, scheduled tasks and logons (apply | skip) -->
+        <Property Id="AUDIT_POLICY" Secure="yes" Value="apply"/>
+        <!-- Vindex: 1 = on an upgrade or re-run, point the existing ossec.conf at VINDEX_MANAGER/ports (keeps client.keys) -->
+        <Property Id="VINDEX_RECONFIGURE" Secure="yes"/>
         <!-- Deprecated options -->
         <Property Id="ADDRESS" Secure="yes"/>
         <Property Id="GROUP" Secure="yes"/>
@@ -154,14 +158,20 @@
         <!-- Vindex custom actions. WixQuietExec runs PowerShell without a console window; its output goes to the MSI log. -->
         <CustomAction Id="SetVindexInExecute" Property="VINDEX_IN_EXECUTE" Value="1" />
         <CustomAction Id="VindexDecodeInstallCode" BinaryKey="VindexScripts" VBScriptCall="DecodeInstallCode" Return="check" Execute="immediate" />
-        <CustomAction Id="VindexSetup64Cmd" Property="VindexSetup64" Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode install -InstallDir &quot;[APPLICATIONFOLDER].&quot; -Sysmon &quot;[SYSMON]&quot; -SysmonConfig &quot;[SYSMON_CONFIG]&quot; -SysmonZip &quot;[SYSMON_ZIP]&quot;" />
+        <CustomAction Id="VindexSetup64Cmd" Property="VindexSetup64" Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode install -InstallDir &quot;[APPLICATIONFOLDER].&quot; -Sysmon &quot;[SYSMON]&quot; -SysmonConfig &quot;[SYSMON_CONFIG]&quot; -SysmonZip &quot;[SYSMON_ZIP]&quot; -AuditPolicy &quot;[AUDIT_POLICY]&quot;" />
         <CustomAction Id="VindexSetup64" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Impersonate="no" Return="check" />
-        <CustomAction Id="VindexSetup32Cmd" Property="VindexSetup32" Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode install -InstallDir &quot;[APPLICATIONFOLDER].&quot; -Sysmon &quot;[SYSMON]&quot; -SysmonConfig &quot;[SYSMON_CONFIG]&quot; -SysmonZip &quot;[SYSMON_ZIP]&quot;" />
+        <CustomAction Id="VindexSetup32Cmd" Property="VindexSetup32" Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode install -InstallDir &quot;[APPLICATIONFOLDER].&quot; -Sysmon &quot;[SYSMON]&quot; -SysmonConfig &quot;[SYSMON_CONFIG]&quot; -SysmonZip &quot;[SYSMON_ZIP]&quot; -AuditPolicy &quot;[AUDIT_POLICY]&quot;" />
         <CustomAction Id="VindexSetup32" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check" />
         <CustomAction Id="VindexRemove64Cmd" Property="VindexRemove64" Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode uninstall -InstallDir &quot;[APPLICATIONFOLDER].&quot;" />
         <CustomAction Id="VindexRemove64" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Impersonate="no" Return="ignore" />
         <CustomAction Id="VindexRemove32Cmd" Property="VindexRemove32" Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode uninstall -InstallDir &quot;[APPLICATIONFOLDER].&quot;" />
         <CustomAction Id="VindexRemove32" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+
+        <!-- Vindex: VINDEX_RECONFIGURE. Validate (immediate), rewrite ossec.conf (deferred, rollback restores the backup), restart on a re-run. -->
+        <CustomAction Id="VindexPrepareReconfigure" BinaryKey="VindexScripts" VBScriptCall="PrepareReconfigure" Return="check" Execute="immediate" />
+        <CustomAction Id="VindexReconfigureRollback" BinaryKey="VindexScripts" VBScriptCall="RollbackReconfigure" Return="ignore" Execute="rollback" Impersonate="no" />
+        <CustomAction Id="VindexReconfigure" BinaryKey="VindexScripts" VBScriptCall="ReconfigureOssecConf" Return="check" Execute="deferred" Impersonate="no" />
+        <CustomAction Id="VindexRestartAgent" BinaryKey="VindexScripts" VBScriptCall="RestartAgent" Return="ignore" Execute="commit" Impersonate="no" />
 
         <CustomAction Id="CreateDumpRegistryKey" BinaryKey="InstallerScripts" VBScriptCall="CreateDumpRegistryKey" Return="check" Execute="deferred" Impersonate="no" />
         <CustomAction Id="RemoveDumpRegistryKey" BinaryKey="InstallerScripts" VBScriptCall="RemoveDumpRegistryKey" Return="ignore" Execute="deferred" Impersonate="no" />
@@ -233,8 +243,14 @@
 
 
             <!-- Vindex: install code fills the VINDEX_* properties before ossec.conf is written -->
-            <Custom Action="SetVindexInExecute" Before="VindexDecodeInstallCode">INSTALL_CODE &lt;&gt; "" AND NOT Installed</Custom>
-            <Custom Action="VindexDecodeInstallCode" Before="SetCustomActionDataValue">INSTALL_CODE &lt;&gt; "" AND NOT Installed</Custom>
+            <Custom Action="SetVindexInExecute" Before="VindexDecodeInstallCode">INSTALL_CODE &lt;&gt; "" AND (NOT Installed OR (VINDEX_RECONFIGURE = "1" AND NOT (REMOVE~="ALL")))</Custom>
+            <Custom Action="VindexDecodeInstallCode" Before="SetCustomActionDataValue">INSTALL_CODE &lt;&gt; "" AND (NOT Installed OR (VINDEX_RECONFIGURE = "1" AND NOT (REMOVE~="ALL")))</Custom>
+            <!-- Vindex: VINDEX_RECONFIGURE on a major upgrade or a re-run of the installed version. A fresh install
+                 already writes these values through CustomAction_InstallerScripts, so it is not repeated there. -->
+            <Custom Action="VindexPrepareReconfigure" After="CustomAction_InstallerScripts">VINDEX_RECONFIGURE = "1" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
+            <Custom Action="VindexReconfigureRollback" Before="VindexReconfigure">VINDEX_RECONFIGURE = "1" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
+            <Custom Action="VindexReconfigure" After="InstallFiles">VINDEX_RECONFIGURE = "1" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
+            <Custom Action="VindexRestartAgent" Before="InstallFinalize">VINDEX_RECONFIGURE = "1" AND Installed AND NOT WIX_UPGRADE_DETECTED AND NOT (REMOVE~="ALL") AND VINDEXRUNNING = "Running"</Custom>
             <!-- Vindex: Sysmon, Sysmon log cap and archive prune task on install and upgrade; cleanup on uninstall -->
             <Custom Action="VindexSetup64Cmd" Before="VindexSetup64">VersionNT64 AND NOT (REMOVE~="ALL")</Custom>
             <Custom Action="VindexSetup64" Before="InstallFinalize">VersionNT64 AND NOT (REMOVE~="ALL")</Custom>
