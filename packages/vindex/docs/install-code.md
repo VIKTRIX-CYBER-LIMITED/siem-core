@@ -22,13 +22,19 @@ payload = application/x-www-form-urlencoded, ASCII only
 
 | Key | Required | Meaning | Allowed value |
 | --- | --- | --- | --- |
-| `m` | yes | Manager address(es) the agent reports to (comma-separated) | `[][A-Za-z0-9.:,-]{1,512}` |
+| `m` | yes | Manager address(es) the agent reports to (comma-separated) | host items (below) joined by single commas, no empty item; 1 to 512 characters |
 | `g` | yes | Agent group(s): the tenant's Wazuh group, e.g. `tenant_acme` | `[A-Za-z0-9_.,-]{1,255}` |
-| `r` | no | Enrolment (authd) server; defaults to `m` | as `m` |
+| `r` | no | Enrolment (authd) server; defaults to the first address in `m` | exactly one host item, no comma |
 | `p` | no | Agent port; default 1514 | digits |
 | `rp` | no | Enrolment port; default 1515 | digits |
 | `k` | no | Enrolment password (`authd.pass`) | printable ASCII except `" & < >`, 1 to 128 characters |
 | `x` | no (set it) | Expiry, Unix seconds UTC | digits |
+
+A host item is a host name or IP address (`[A-Za-z0-9.:-]{1,255}`) or one bracketed IPv6 address
+(`[2001:db8::1]`). Brackets anywhere else, and an empty item (`host,`, `,host`, `a,,b`), make the
+code invalid: an empty item would become an empty `<address>` and the agent would not connect.
+The Windows installer and `tools/make_install_code.py` apply these checks;
+`common/vindex-agent` (Linux, macOS) still uses the older single-pattern check.
 
 Unknown keys are ignored, so later fields stay backwards compatible. Any invalid value rejects the
 whole code: values are written into `ossec.conf`, so the checks also block XML injection.

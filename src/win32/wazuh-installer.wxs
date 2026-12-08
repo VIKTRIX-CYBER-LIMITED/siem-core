@@ -169,6 +169,7 @@
 
         <!-- Vindex: VINDEX_RECONFIGURE. Validate (immediate), rewrite ossec.conf (deferred, rollback restores the backup), restart on a re-run. -->
         <CustomAction Id="VindexPrepareReconfigure" BinaryKey="VindexScripts" VBScriptCall="PrepareReconfigure" Return="check" Execute="immediate" />
+        <CustomAction Id="VindexValidateInstallTargets" BinaryKey="VindexScripts" VBScriptCall="ValidateInstallTargets" Return="check" Execute="immediate" />
         <CustomAction Id="VindexReconfigureRollback" BinaryKey="VindexScripts" VBScriptCall="RollbackReconfigure" Return="ignore" Execute="rollback" Impersonate="no" />
         <CustomAction Id="VindexReconfigure" BinaryKey="VindexScripts" VBScriptCall="ReconfigureOssecConf" Return="check" Execute="deferred" Impersonate="no" />
         <CustomAction Id="VindexRestartAgent" BinaryKey="VindexScripts" VBScriptCall="RestartAgent" Return="ignore" Execute="commit" Impersonate="no" />
@@ -204,19 +205,19 @@
             <Custom Action="CloseGUI" Before="InstallValidate"></Custom>
 
             <!-- Set deployment values -->
-            <Custom Action="SetWazuhManager" Before="SetCustomActionDataValue">ADDRESS &lt;&gt; "" AND VINDEX_MANAGER = ""</Custom>
-            <Custom Action="SetWazuhManagerPort" Before="SetCustomActionDataValue">SERVER_PORT &lt;&gt; "" AND VINDEX_MANAGER_PORT = ""</Custom>
-            <Custom Action="SetWazuhManagerProtocol" Before="SetCustomActionDataValue">PROTOCOL &lt;&gt; "" AND VINDEX_PROTOCOL = ""</Custom>
-            <Custom Action="SetRegistrationServer" Before="SetCustomActionDataValue">AUTHD_SERVER &lt;&gt; "" AND VINDEX_REGISTRATION_SERVER = ""</Custom>
-            <Custom Action="SetRegistrationPort" Before="SetCustomActionDataValue">AUTHD_PORT &lt;&gt; "" AND VINDEX_REGISTRATION_PORT = ""</Custom>
-            <Custom Action="SetRegistrationPassword" Before="SetCustomActionDataValue">PASSWORD &lt;&gt; "" AND VINDEX_REGISTRATION_PASSWORD = ""</Custom>
-            <Custom Action="SetWazuhKeepAlive" Before="SetCustomActionDataValue">NOTIFY_TIME &lt;&gt; "" AND VINDEX_KEEP_ALIVE_INTERVAL = ""</Custom>
-            <Custom Action="SetWazuhTimeReconnect" Before="SetCustomActionDataValue">TIME_RECONNECT &lt;&gt; "" AND VINDEX_TIME_RECONNECT = ""</Custom>
-            <Custom Action="SetRegistrationCA" Before="SetCustomActionDataValue">CERTIFICATE &lt;&gt; "" AND VINDEX_REGISTRATION_CA = ""</Custom>
-            <Custom Action="SetRegistrationCertificate" Before="SetCustomActionDataValue">PEM &lt;&gt; "" AND VINDEX_REGISTRATION_CERTIFICATE = ""</Custom>
-            <Custom Action="SetRegistrationKet" Before="SetCustomActionDataValue">KEY &lt;&gt; "" AND VINDEX_REGISTRATION_KEY = ""</Custom>
-            <Custom Action="SetAgentName" Before="SetCustomActionDataValue">AGENT_NAME &lt;&gt; "" AND VINDEX_AGENT_NAME = ""</Custom>
-            <Custom Action="SetAgentGroup" Before="SetCustomActionDataValue">GROUP &lt;&gt; "" AND VINDEX_AGENT_GROUP = ""</Custom>
+            <Custom Action="SetWazuhManager" Before="SetVindexInExecute">ADDRESS &lt;&gt; "" AND VINDEX_MANAGER = ""</Custom>
+            <Custom Action="SetWazuhManagerPort" Before="SetVindexInExecute">SERVER_PORT &lt;&gt; "" AND VINDEX_MANAGER_PORT = ""</Custom>
+            <Custom Action="SetWazuhManagerProtocol" Before="SetVindexInExecute">PROTOCOL &lt;&gt; "" AND VINDEX_PROTOCOL = ""</Custom>
+            <Custom Action="SetRegistrationServer" Before="SetVindexInExecute">AUTHD_SERVER &lt;&gt; "" AND VINDEX_REGISTRATION_SERVER = ""</Custom>
+            <Custom Action="SetRegistrationPort" Before="SetVindexInExecute">AUTHD_PORT &lt;&gt; "" AND VINDEX_REGISTRATION_PORT = ""</Custom>
+            <Custom Action="SetRegistrationPassword" Before="SetVindexInExecute">PASSWORD &lt;&gt; "" AND VINDEX_REGISTRATION_PASSWORD = ""</Custom>
+            <Custom Action="SetWazuhKeepAlive" Before="SetVindexInExecute">NOTIFY_TIME &lt;&gt; "" AND VINDEX_KEEP_ALIVE_INTERVAL = ""</Custom>
+            <Custom Action="SetWazuhTimeReconnect" Before="SetVindexInExecute">TIME_RECONNECT &lt;&gt; "" AND VINDEX_TIME_RECONNECT = ""</Custom>
+            <Custom Action="SetRegistrationCA" Before="SetVindexInExecute">CERTIFICATE &lt;&gt; "" AND VINDEX_REGISTRATION_CA = ""</Custom>
+            <Custom Action="SetRegistrationCertificate" Before="SetVindexInExecute">PEM &lt;&gt; "" AND VINDEX_REGISTRATION_CERTIFICATE = ""</Custom>
+            <Custom Action="SetRegistrationKet" Before="SetVindexInExecute">KEY &lt;&gt; "" AND VINDEX_REGISTRATION_KEY = ""</Custom>
+            <Custom Action="SetAgentName" Before="SetVindexInExecute">AGENT_NAME &lt;&gt; "" AND VINDEX_AGENT_NAME = ""</Custom>
+            <Custom Action="SetAgentGroup" Before="SetVindexInExecute">GROUP &lt;&gt; "" AND VINDEX_AGENT_GROUP = ""</Custom>
 
             <!-- Delete OSSEC service if it exist -->
             <Custom Action="CheckSvcRunning" Before="AppSearch"></Custom>
@@ -244,11 +245,15 @@
 
             <!-- Vindex: install code fills the VINDEX_* properties before ossec.conf is written -->
             <Custom Action="SetVindexInExecute" Before="VindexDecodeInstallCode">INSTALL_CODE &lt;&gt; "" AND (NOT Installed OR (VINDEX_RECONFIGURE = "1" AND NOT (REMOVE~="ALL")))</Custom>
-            <Custom Action="VindexDecodeInstallCode" Before="SetCustomActionDataValue">INSTALL_CODE &lt;&gt; "" AND (NOT Installed OR (VINDEX_RECONFIGURE = "1" AND NOT (REMOVE~="ALL")))</Custom>
-            <!-- Vindex: VINDEX_RECONFIGURE on a major upgrade or a re-run of the installed version. A fresh install
-                 already writes these values through CustomAction_InstallerScripts, so it is not repeated there.
-                 Prepare runs for any non-empty value so that a value other than 1 or 0 fails instead of being ignored. -->
-            <Custom Action="VindexPrepareReconfigure" After="CustomAction_InstallerScripts">VINDEX_RECONFIGURE &lt;&gt; "" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
+            <Custom Action="VindexDecodeInstallCode" Before="InstallInitialize">INSTALL_CODE &lt;&gt; "" AND (NOT Installed OR (VINDEX_RECONFIGURE = "1" AND NOT (REMOVE~="ALL")))</Custom>
+            <!-- Vindex: the deployment values, the code decode and the checks below run before InstallInitialize,
+                 so a refusal stops the install before RemoveExistingProducts (right after InstallInitialize)
+                 removes the installed version. Fresh install: ValidateInstallTargets checks the final manager,
+                 enrolment server, ports and protocol before CustomAction_InstallerScripts writes them.
+                 VINDEX_RECONFIGURE on a major upgrade or a re-run of the installed version: Prepare runs for any
+                 non-empty value so that a value other than 1 or 0 fails instead of being ignored. -->
+            <Custom Action="VindexValidateInstallTargets" After="VindexDecodeInstallCode">(NOT WIX_UPGRADE_DETECTED) AND (NOT PATCH) AND (NOT Installed)</Custom>
+            <Custom Action="VindexPrepareReconfigure" After="VindexValidateInstallTargets">VINDEX_RECONFIGURE &lt;&gt; "" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
             <Custom Action="VindexReconfigureRollback" Before="VindexReconfigure">VINDEX_RECONFIGURE = "1" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
             <Custom Action="VindexReconfigure" After="InstallFiles">VINDEX_RECONFIGURE = "1" AND (WIX_UPGRADE_DETECTED OR Installed) AND NOT (REMOVE~="ALL")</Custom>
             <Custom Action="VindexRestartAgent" Before="InstallFinalize">VINDEX_RECONFIGURE = "1" AND Installed AND NOT WIX_UPGRADE_DETECTED AND NOT (REMOVE~="ALL") AND VINDEXRUNNING = "Running"</Custom>

@@ -120,9 +120,13 @@ The values come from `VINDEX_MANAGER`, `VINDEX_MANAGER_PORT`, `VINDEX_PROTOCOL`,
   the install with nothing changed, instead of quietly running a plain upgrade.
 
 How it behaves:
-- **Validation.** Values pass the install-code checks (no XML metacharacters; ports 1 to 65535;
-  protocol `tcp` or `udp`) before anything changes. An invalid value, or the flag with no value,
-  fails the install with nothing changed.
+- **Validation.** Values pass the install-code checks (no XML metacharacters; a manager list with
+  no empty item, so `host,`, `,host` and `a,,b` are refused; exactly one enrolment server; ports 1
+  to 65535; protocol `tcp` or `udp`) before anything changes. The checks run before
+  InstallInitialize, so on an upgrade a refusal stops the install before the installed version is
+  removed. An invalid value, or the flag with no value, fails the install with nothing changed. A
+  fresh install applies the same checks to the final manager, enrolment server, ports and protocol
+  (explicit, legacy `ADDRESS`/`AUTHD_SERVER`/... or from the code).
 - **Comments.** If the `<client>` section of `ossec.conf` contains an XML comment, the move is
   refused and the install fails with `ossec.conf` unchanged (a commented `<server>` could be
   mistaken for the live one). Remove the comment and run it again. Commented-out sections outside

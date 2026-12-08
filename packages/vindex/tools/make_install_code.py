@@ -14,9 +14,12 @@ import re
 import time
 import urllib.parse
 
+# A host item: a host name or IP address, or one bracketed IPv6 address. m is a comma-separated
+# list of items with no empty item; r is exactly one item. Both are at most 512 characters.
+HOST = r"(?:[A-Za-z0-9.:-]{1,255}|\[[0-9A-Fa-f:.]{2,45}\])"
 RULES = {
-    "m": r"[A-Za-z0-9.:,\[\]-]{1,512}",
-    "r": r"[A-Za-z0-9.:,\[\]-]{1,512}",
+    "m": rf"(?=.{{1,512}}$){HOST}(?:,{HOST})*",
+    "r": rf"(?=.{{1,512}}$){HOST}",
     "g": r"[A-Za-z0-9_.,-]{1,255}",
     "k": r"[ !#-%'-;=?-~]{1,128}",  # printable ASCII except " & < >
     "p": r"[0-9]{1,10}",

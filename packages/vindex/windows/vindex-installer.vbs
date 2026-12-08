@@ -87,15 +87,39 @@ Private Function UnixNowUtc()
     On Error GoTo 0
 End Function
 
+' A comma-separated list of hosts, at most 512 characters and maxItems items (0 = no limit). Each
+' item is a host name or IP address, or one bracketed IPv6 address such as [2001:db8::1]. An empty
+' item ("host,", ",host", "a,,b") is refused: it would become an empty <address> and the agent
+' would not start.
+Private Function ValidHostList(ByVal v, ByVal maxItems)
+    Dim re, items, i
+    ValidHostList = False
+    If Len(v) < 1 Or Len(v) > 512 Then Exit Function
+    items = Split(v, ",")
+    If UBound(items) < 0 Then Exit Function
+    If maxItems > 0 And UBound(items) + 1 > maxItems Then Exit Function
+    Set re = New RegExp
+    re.Pattern = "^([A-Za-z0-9.:\-]{1,255}|\[[0-9A-Fa-f:.]{2,45}\])$"
+    For i = 0 To UBound(items)
+        If Not re.Test(items(i)) Then Exit Function
+    Next
+    ValidHostList = True
+End Function
+
 ' Values must be plain host names, group names or numbers: they are written into ossec.conf.
+' m is a manager list; r (enrolment server) is exactly one host.
 Private Function SafeValue(ByVal key, ByVal v)
     Dim re
     Set re = New RegExp
     Select Case key
         Case "p", "rp", "x"
             re.Pattern = "^[0-9]{1,10}$"
-        Case "m", "r"
-            re.Pattern = "^[A-Za-z0-9.:\-\[\],]{1,512}$"
+        Case "m"
+            SafeValue = ValidHostList(v, 0)
+            Exit Function
+        Case "r"
+            SafeValue = ValidHostList(v, 1)
+            Exit Function
         Case "g"
             re.Pattern = "^[A-Za-z0-9_.\-,]{1,255}$"
         Case "k"
@@ -122,7 +146,7 @@ End Sub
 ' VINDEX_CODE_ERROR to a message the dialog can show. Fails the install only in the execute
 ' sequence, so a typo in the dialog returns the user to the field instead of aborting.
 Function DecodeInstallCode()
-    Dim code, payload, pairs, pair, i, kv, key, val, fields, failInstall
+    Dim code, payload, pairs, pair, i, kv, key, val, fields, failInstall, firstManager
     DecodeInstallCode = ERROR_SUCCESS
     failInstall = (Session.Property("VINDEX_IN_EXECUTE") = "1")
     Session.Property("VINDEX_CODE_VALID") = "0"
@@ -197,7 +221,13 @@ Function DecodeInstallCode()
 
     SetIfEmpty "VINDEX_MANAGER", fields("m")
     SetIfEmpty "VINDEX_AGENT_GROUP", fields("g")
-    If fields.Exists("r") Then SetIfEmpty "VINDEX_REGISTRATION_SERVER", fields("r") Else SetIfEmpty "VINDEX_REGISTRATION_SERVER", fields("m")
+    ' Without r, enrolment goes to the first manager (manager_address takes one host, not a list).
+    If fields.Exists("r") Then
+        SetIfEmpty "VINDEX_REGISTRATION_SERVER", fields("r")
+    Else
+        firstManager = Split(fields("m"), ",")
+        SetIfEmpty "VINDEX_REGISTRATION_SERVER", firstManager(0)
+    End If
     ' A code without p/rp means the default ports (the console leaves them out when they are 1514
     ' and 1515). On a fresh install the empty property already gives the default; on a
     ' VINDEX_RECONFIGURE move an empty port would keep the current one, so the default is written.
@@ -247,8 +277,33 @@ Private Function ValidProtocol(ByVal v)
     ValidProtocol = re.Test(v)
 End Function
 
-' Immediate: validate the target values before anything on the machine changes, then hand them to
-' the deferred and rollback actions. Fails the install (nothing changed yet) on any invalid value.
+' Name of the first invalid target property, or "" when all given values are valid.
+Private Function BadTarget(ByVal m, ByVal p, ByVal proto, ByVal r, ByVal rp)
+    BadTarget = ""
+    If m <> "" And Not SafeValue("m", m) Then BadTarget = "VINDEX_MANAGER"
+    If p <> "" And Not ValidPort(p) Then BadTarget = "VINDEX_MANAGER_PORT"
+    If proto <> "" And Not ValidProtocol(proto) Then BadTarget = "VINDEX_PROTOCOL"
+    If r <> "" And Not SafeValue("r", r) Then BadTarget = "VINDEX_REGISTRATION_SERVER"
+    If rp <> "" And Not ValidPort(rp) Then BadTarget = "VINDEX_REGISTRATION_PORT"
+End Function
+
+' Immediate, fresh install only, before InstallInitialize: the same checks on the final
+' properties (explicit VINDEX_*, legacy ADDRESS/AUTHD_SERVER/..., or the install code) before the
+' upstream config action writes them into ossec.conf.
+Function ValidateInstallTargets()
+    Dim bad
+    ValidateInstallTargets = ERROR_SUCCESS
+    bad = BadTarget(CleanProp("VINDEX_MANAGER"), CleanProp("VINDEX_MANAGER_PORT"), CleanProp("VINDEX_PROTOCOL"), _
+        CleanProp("VINDEX_REGISTRATION_SERVER"), CleanProp("VINDEX_REGISTRATION_PORT"))
+    If bad <> "" Then
+        LogInfo bad & " is not a valid host name, address list, port or protocol. Nothing was installed."
+        ValidateInstallTargets = ERROR_INSTALL_FAILURE
+    End If
+End Function
+
+' Immediate, before InstallInitialize (so before RemoveExistingProducts removes the installed
+' version): validate the target values, then hand them to the deferred and rollback actions.
+' Fails the install (nothing changed yet) on any invalid value.
 Function PrepareReconfigure()
     Dim m, p, proto, r, rp, home, stamp, bad, flag
     PrepareReconfigure = ERROR_SUCCESS
@@ -267,12 +322,7 @@ Function PrepareReconfigure()
     proto = CleanProp("VINDEX_PROTOCOL")
     r = CleanProp("VINDEX_REGISTRATION_SERVER")
     rp = CleanProp("VINDEX_REGISTRATION_PORT")
-    bad = ""
-    If m <> "" And Not SafeValue("m", m) Then bad = "VINDEX_MANAGER"
-    If p <> "" And Not ValidPort(p) Then bad = "VINDEX_MANAGER_PORT"
-    If proto <> "" And Not ValidProtocol(proto) Then bad = "VINDEX_PROTOCOL"
-    If r <> "" And Not SafeValue("r", r) Then bad = "VINDEX_REGISTRATION_SERVER"
-    If rp <> "" And Not ValidPort(rp) Then bad = "VINDEX_REGISTRATION_PORT"
+    bad = BadTarget(m, p, proto, r, rp)
     If bad <> "" Then
         LogInfo "VINDEX_RECONFIGURE: " & bad & " is not a valid host name, address list, port or protocol."
         PrepareReconfigure = ERROR_INSTALL_FAILURE
