@@ -192,6 +192,13 @@ function Assert-MicrosoftSigned([string]$Path) {
         $subject = if ($sig -and $sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { 'none' }
         throw "Sysmon binary $Path is not validly signed by Microsoft (Status=$status, Subject=$subject)."
     }
+    # Publisher alone is not identity: any Microsoft-signed binary (a renamed LOLBin in a supplied
+    # SysmonZip) would pass the check above. Require the Sysmon product name too (fail closed).
+    # Proven on DEMO-WIN 12-12: inbox Sysmon 15.22 and Sysinternals both report 'Sysinternals Sysmon'.
+    $product = [string](Get-Item -LiteralPath $Path).VersionInfo.ProductName
+    if ($product -ne 'Sysinternals Sysmon') {
+        throw "Binary $Path is Microsoft-signed but is not Sysmon (ProductName=$product)."
+    }
 }
 
 function Invoke-SignedSysmon([string]$Path, [string[]]$Arguments, [switch]$AllowNonZero) {
