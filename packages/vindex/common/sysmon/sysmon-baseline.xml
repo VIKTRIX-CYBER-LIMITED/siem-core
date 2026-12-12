@@ -25,12 +25,20 @@
 
   Measured 2026-10-04 00:00 to 10:35 UTC on agent 002 (archives.json, read-only;
   40,531 Sysmon events in 10.6 h, 135 of them alerted):
-    EID 23  14,664  all level 0; Chrome/Codex/Slack/Claude/WhatsApp caches and
-                    the Comms POOM store. FileDelete COPIES every deleted file
-                    into the ArchiveDirectory (C:\viktrix-sysmon): 14.6k copies
-                    per 10 h with no cleanup. Broad delete logging moves to
-                    EID 26 (log only); EID 23 keeps the copy for executables,
-                    scripts, dumps, Startup and task files.
+    EID 23  DISABLED 2026-12-04 (owner): no Sysmon copy-on-delete. The empty
+                    FileDelete include below logs nothing and archives nothing;
+                    EID 26 is the delete record (TargetFilename, SHA-256
+                    Hashes, writer ProcessGuid) and no file bytes are kept.
+                    The old baseline copied 14,664 files per 10.6 h into
+                    C:\viktrix-sysmon and filled the 1 TB system disk.
+    EID 9   37,418 per week on 002 (11-27..12-03 research view; the live
+                    sensor config differs from this file): System 20,637 and
+                    svchost 12,935 are OS volume reads. The tight include
+                    below keeps every \Device\Harddisk* read and excludes
+                    those two images (33,572/week); the rest (lsass, wmiprvse,
+                    vssvc, taskhostw, ...) stays visible.
+    EID 19-21 0 in the same archive (empty include = not collected); WMI
+                    permanent subscriptions are low volume and stay included.
     EID 17+18 10,121 all level 0; 10,042 were \LOCAL\mojo.N.N.N Chromium IPC
                     (chrome, msedgewebview2, claude, msedge) matched by the
                     "\mojo." include. Replaced with the two exact Cobalt Strike
@@ -94,12 +102,16 @@
   Hash SHA256 only. MD5/SHA1 on this estate were a measured enrichment flood.
   CheckRevocation is True: BYOVD drivers are typically signed with leaked or
   revoked certificates; with revocation off they report Valid.
+  CopyOnDeletePE is absent: the default is False. The installed Sysmon 15.21
+  ARM64 build rejects the explicit element with a silent validation failure
+  (bisected on 002 on 2026-12-10), so it must not be set. With no
+  ArchiveDirectory and an empty FileDelete include there is no copy-on-delete
+  path; EID 26 carries the SHA-256/path/writer record.
 -->
 <Sysmon schemaversion="4.91">
   <HashAlgorithms>SHA256</HashAlgorithms>
   <CheckRevocation>True</CheckRevocation>
   <DnsLookup>False</DnsLookup>
-  <ArchiveDirectory>viktrix-sysmon</ArchiveDirectory>
 
   <EventFiltering>
 
@@ -340,9 +352,23 @@
     </RuleGroup>
 
     <!-- EID 9 raw disk: DETECT (T1003.002/.003 SAM/NTDS via \\.\ , T1006).
-         Rare; include all. Wazuh 61611 is level 0: rule proposed. -->
+         Tight include: every read of a hard disk or volume device. The two
+         measured OS volume readers are excluded at the sensor: System
+         (20,637/week) and System32\svchost.exe (12,935/week); the remaining
+         ~3.8k/week on 002 are the rare reads worth alerting on. Local 100843
+         is level 10 on \Device\HarddiskVolume; routine exit classifies
+         verified System/SCM reads. Do not empty this include: an empty
+         include logs nothing. -->
     <RuleGroup groupRelation="or">
-      <RawAccessRead onmatch="include" />
+      <RawAccessRead onmatch="include">
+        <Device condition="contains">\Device\Harddisk</Device>
+      </RawAccessRead>
+    </RuleGroup>
+    <RuleGroup groupRelation="or">
+      <RawAccessRead onmatch="exclude">
+        <Image condition="is">System</Image>
+        <Image condition="is">C:\Windows\System32\svchost.exe</Image>
+      </RawAccessRead>
     </RuleGroup>
 
     <!-- EID 10 ProcessAccess: DETECT. Targeted include. LSASS dump masks
@@ -425,6 +451,10 @@
         <TargetFilename name="technique_id=T1547.001,technique_name=Startup Folder" condition="contains">\Start Menu\Programs\Startup\</TargetFilename>
         <TargetFilename name="technique_id=T1053.005,technique_name=Scheduled Task" condition="begin with">C:\Windows\System32\Tasks\</TargetFilename>
         <TargetFilename name="technique_id=T1053.005,technique_name=Scheduled Task" condition="begin with">C:\Windows\Tasks\</TargetFilename>
+        <!-- T1565.001 DNS/name resolution hijack: hosts, lmhosts, networks, protocol, services.
+             Any file under drivers\etc, whatever its name. An in-place append without a new
+             handle is caught by the realtime FIM directory (owner rollout), not EID 11. -->
+        <TargetFilename name="technique_id=T1565.001,technique_name=Stored Data Manipulation" condition="begin with">C:\Windows\System32\drivers\etc\</TargetFilename>
         <TargetFilename name="technique_id=T1137,technique_name=Office Application Startup" condition="contains any">\Microsoft\Word\STARTUP\;\Microsoft\Excel\XLSTART\;\Microsoft\AddIns\;\Microsoft\Outlook\VbaProject.OTM;\Microsoft\Templates\Normal.dotm</TargetFilename>
         <Rule groupRelation="and">
           <TargetFilename name="technique_id=T1003.001,technique_name=LSASS Memory" condition="contains">lsass</TargetFilename>
@@ -577,7 +607,27 @@
          BAM execution stamps that duplicate EID 1, W32Time secure-time
          counters, ClipSVC licensing, VSS diagnostics, Bluetooth/device
          association state). SetValue under Tcpip\Parameters (NameServer,
-         T1557) still logs: the Tcpip exclude is CreateKey only. -->
+         T1557) still logs: the Tcpip exclude is CreateKey only.
+
+         Servicing churn: TiWorker writes the driver-package store and the
+         service keys of every driver it installs. On 002 2026-12-10 03:34Z
+         that burst dropped 59,702 registry events from the Sysmon driver
+         queue (EID 255, 50,001-entry queue); 5,007 of the 5,151 TiWorker
+         registry events in that hour were under \Services\ or
+         \DriverDatabase\. Exclude only the signed servicing writer and that
+         key class: every other writer still logs Run/RunOnce, Services,
+         IFEO, Winlogon, AppInit and InprocServer32.
+
+         The TiWorker match is the product's canonical servicing-stack
+         identity (core/catalogues/persistence_s1.toml): the image must begin
+         in one of the four architecture package folders directly under
+         WinSxS and end in \TiWorker.exe. A merely named TiWorker.exe, a
+         WinSxS\Temp copy or any other writable subfolder does not match.
+         dismhost in the WinRE scratch mount is the same case for the offline
+         hive (1,479 events on 12-09); its TargetObject must be the mounted
+         offline hive's SYSTEM/DRIVERS key, never a live-hive key (a planted
+         dismhost.exe writing HKLM\SYSTEM\ControlSet001\Services stays
+         visible). Never exclude those key classes without the writer. -->
     <RuleGroup groupRelation="or">
       <RegistryEvent onmatch="include">
         <TargetObject name="technique_id=T1547.001,technique_name=Registry Run Keys" condition="contains any">\CurrentVersion\Run;\CurrentVersion\RunOnce;\CurrentVersion\RunOnceEx;\CurrentVersion\RunServices;\CurrentVersion\Policies\Explorer\Run</TargetObject>
@@ -630,6 +680,31 @@
         <TargetObject condition="contains">\Services\DeviceAssociationService\State\Store\</TargetObject>
         <TargetObject condition="contains">\Services\DisplayEnhancementService\State\</TargetObject>
         <TargetObject condition="contains">\Services\BTHPORT\Parameters\Devices\</TargetObject>
+        <Rule groupRelation="and">
+          <Image condition="begin with">C:\Windows\WinSxS\amd64_microsoft-windows-servicingstack_31bf3856ad364e35_</Image>
+          <Image condition="end with">\TiWorker.exe</Image>
+          <TargetObject condition="contains any">\Services\;\DriverDatabase\</TargetObject>
+        </Rule>
+        <Rule groupRelation="and">
+          <Image condition="begin with">C:\Windows\WinSxS\arm64_microsoft-windows-servicingstack_31bf3856ad364e35_</Image>
+          <Image condition="end with">\TiWorker.exe</Image>
+          <TargetObject condition="contains any">\Services\;\DriverDatabase\</TargetObject>
+        </Rule>
+        <Rule groupRelation="and">
+          <Image condition="begin with">C:\Windows\WinSxS\x86_microsoft-windows-servicingstack_31bf3856ad364e35_</Image>
+          <Image condition="end with">\TiWorker.exe</Image>
+          <TargetObject condition="contains any">\Services\;\DriverDatabase\</TargetObject>
+        </Rule>
+        <Rule groupRelation="and">
+          <Image condition="begin with">C:\Windows\WinSxS\wow64_microsoft-windows-servicingstack_31bf3856ad364e35_</Image>
+          <Image condition="end with">\TiWorker.exe</Image>
+          <TargetObject condition="contains any">\Services\;\DriverDatabase\</TargetObject>
+        </Rule>
+        <Rule groupRelation="and">
+          <Image condition="begin with">C:\$WinREAgent\Scratch\</Image>
+          <Image condition="end with">\dismhost.exe</Image>
+          <TargetObject condition="contains any">/$WinREAgent/Scratch/Mount/Windows/System32/config/SYSTEM\ControlSet001\Services\;/$WinREAgent/Scratch/Mount/Windows/System32/config/SYSTEM\DriverDatabase\;/$WinREAgent/Scratch/Mount/Windows/System32/config/DRIVERS\DriverDatabase\</TargetObject>
+        </Rule>
       </RegistryEvent>
     </RuleGroup>
 
@@ -683,10 +758,15 @@
       </PipeEvent>
     </RuleGroup>
 
-    <!-- EID 19-21 WMI persistence: DETECT (Wazuh 89501/89502). Low volume;
-         include all. -->
+    <!-- EID 19-21 WMI persistence (T1546.003): DETECT (Wazuh 89501/89502;
+         correlator chain E rule E_wmi_event_subscription). Low volume, so
+         include the only two Operation values Sysmon emits. The prior empty
+         include logged nothing (0 in the 11-27..12-03 archive). -->
     <RuleGroup groupRelation="or">
-      <WmiEvent onmatch="include" />
+      <WmiEvent onmatch="include">
+        <Operation condition="is">Created</Operation>
+        <Operation condition="is">Deleted</Operation>
+      </WmiEvent>
     </RuleGroup>
 
     <!-- EID 22 DNS: TIMELINE (name a suspicious image resolved; 61617 level 0).
@@ -720,80 +800,26 @@
       </DnsQuery>
     </RuleGroup>
 
-    <!-- EID 23 FileDelete (archived copy): FORENSIC. Sysmon copies each
-         matching deleted file into \viktrix-sysmon on the volume root, SYSTEM
-         ACL, no cleanup. Keep the copy only where the file itself is the
-         evidence: executables, scripts, dumps, task definitions and Startup
-         items deleted from user-writable or system paths (attacker cleanup,
-         T1070.004). Everything else goes to EID 26 (log only). Measured
-         before this split: 14,664 copies per 10 h, 5,495 .tmp, 3,659 .json,
-         3,454 without extension; 0 of them an executable or script. -->
+    <!-- EID 23 FileDelete (archived copy): DISABLED (owner 2026-12-04, no
+         copy-on-delete). An empty include logs nothing and archives nothing;
+         do not delete the tag: an absent filter falls back to log-all and
+         the default ArchiveDirectory. The delete timeline is EID 26 below:
+         path, SHA-256 and writer, no file bytes. The old baseline copied
+         14,664 files per 10.6 h into the system drive (T1070.004 visible on
+         EID 26; content recovery is deliberately not a product capability). -->
     <RuleGroup groupRelation="or">
-      <FileDelete onmatch="include">
-        <TargetFilename name="technique_id=T1070.004,technique_name=File Deletion" condition="contains">\Start Menu\Programs\Startup\</TargetFilename>
-        <TargetFilename condition="begin with">C:\Windows\System32\Tasks\</TargetFilename>
-        <TargetFilename condition="begin with">C:\Windows\Tasks\</TargetFilename>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\System32\;\Windows\SysWOW64\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.exe</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\System32\;\Windows\SysWOW64\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.dll</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\System32\;\Windows\SysWOW64\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.sys</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.ps1</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.vbs</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.js</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.bat</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.cmd</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.hta</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.lnk</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.scr</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.msi</TargetFilename>
-        </Rule>
-        <Rule groupRelation="and">
-          <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\Temp\</TargetFilename>
-          <TargetFilename condition="end with">.dmp</TargetFilename>
-        </Rule>
-      </FileDelete>
+      <FileDelete onmatch="include" />
     </RuleGroup>
 
-    <!-- EID 26 FileDeleteDetected (log only): TIMELINE (ransomware / wiper /
-         cleanup in user space, what a dropper removed after itself). Broad
-         include; the exclude set is browser profile and cache stores, MSIX app
-         LocalCache, crash/telemetry spools and the Comms POOM store, which were
-         13,600 of 14,664 deletes per 10 h and never belong to an attack
-         timeline (creates in those paths are still covered by EID 11/29). -->
+    <!-- EID 26 FileDeleteDetected (log only): the delete record. Every event
+         carries TargetFilename, SHA-256 Hashes and the writer ProcessGuid; the
+         file bytes are never copied (owner 2026-12-04: EID 26 hash-only, no
+         copy-on-delete). TIMELINE (ransomware / wiper / cleanup in user
+         space, what a dropper removed after itself). Broad include; the
+         exclude set is browser profile and cache stores, MSIX app LocalCache,
+         crash/telemetry spools and the Comms POOM store, which were 13,600 of
+         14,664 deletes per 10 h and never belong to an attack timeline
+         (creates in those paths are still covered by EID 11/29). -->
     <RuleGroup groupRelation="or">
       <FileDeleteDetected onmatch="include">
         <TargetFilename condition="contains any">\AppData\;\Temp\;\Downloads\;\Users\Public\;\ProgramData\;\Windows\System32\;\Windows\SysWOW64\;\Windows\Tasks\;\Windows\Temp\</TargetFilename>

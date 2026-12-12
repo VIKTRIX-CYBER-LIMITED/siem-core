@@ -12,11 +12,11 @@ next branch is cut when the manager is upgraded.
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| Package | `vindex-agent-4.14.9-6.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
+| Package | `vindex-agent-4.14.9-7.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
 | Enrolment | `INSTALL_CODE=` or install-code page | `install.sh --code` or `vindex-agent enrol` | `vindex-agent enrol` |
-| Telemetry extras | Sysmon with `sysmon-baseline.xml`; audit policy for 4698 and 4624/4625, plus 4688 (with command line) when Sysmon is not running | auditd + `50-soc-audit.rules`, audit.log collected | none (unified logs from the agent) |
+| Telemetry extras | Native Windows `Sysmon` optional feature when present (Win11 / Server 2025), else verified Sysinternals Sysmon with `sysmon-baseline.xml`; `TaskScheduler/Operational` enabled; audit policy for 4698 and 4624/4625, plus 4688 (with command line) when Sysmon is not running | auditd + `50-soc-audit.rules`, audit.log collected | none (unified logs from the agent) |
 | SOC response scripts | `soc-block-ip*`, `soc-hash-file`, `soc-investigate-ip` | `soc-block-ip` | none |
-| Housekeeping | `Vindex Sysmon archive prune` task; Sysmon log capped at 256 MB, overwriting | none | none |
+| Housekeeping | `Vindex Sysmon archive purge` task (purges retired `C:\viktrix-sysmon`, removes legacy prune tasks); Sysmon log capped at 256 MB, overwriting | none | none |
 
 "Wazuh" is replaced wherever a customer sees it: product name, publisher, Add/Remove Programs,
 Windows service name (`VindexSvc`, display name `Vindex Agent`), Windows primary daemon binary
@@ -98,9 +98,9 @@ transaction, without a reboot.
 
 ```powershell
 # Plain in-place upgrade (keeps agent ID, key, group and ossec.conf)
-msiexec /i vindex-agent-4.14.9-6.msi /qn /l*v C:\Windows\Temp\vindex-upgrade.log
+msiexec /i vindex-agent-4.14.9-7.msi /qn /l*v C:\Windows\Temp\vindex-upgrade.log
 # Also replace an existing Sysmon config with the bundled baseline
-msiexec /i vindex-agent-4.14.9-6.msi SYSMON_CONFIG=replace /qn /l*v C:\Windows\Temp\vindex-upgrade.log
+msiexec /i vindex-agent-4.14.9-7.msi SYSMON_CONFIG=replace /qn /l*v C:\Windows\Temp\vindex-upgrade.log
 ```
 
 **Moving an agent to another manager or port: `VINDEX_RECONFIGURE=1`.** This applies on an upgrade
@@ -146,7 +146,7 @@ How it behaves:
 ```powershell
 # Upgrade and move to a second on-prem Vindex VM behind the same public address
 # (WAN 1524 -> VM:1514 agent traffic, WAN 1525 -> VM:1515 enrolment)
-msiexec /i vindex-agent-4.14.9-6.msi VINDEX_RECONFIGURE=1 VINDEX_MANAGER=agent.example.com VINDEX_MANAGER_PORT=1524 VINDEX_REGISTRATION_SERVER=agent.example.com VINDEX_REGISTRATION_PORT=1525 /qn /l*v C:\Windows\Temp\vindex-move.log
+msiexec /i vindex-agent-4.14.9-7.msi VINDEX_RECONFIGURE=1 VINDEX_MANAGER=agent.example.com VINDEX_MANAGER_PORT=1524 VINDEX_REGISTRATION_SERVER=agent.example.com VINDEX_REGISTRATION_PORT=1525 /qn /l*v C:\Windows\Temp\vindex-move.log
 ```
 
 A different manager does not know this agent's key. Unless the agent's `client.keys` entry is
@@ -231,10 +231,15 @@ agent/latest/install.sh                          (copy of the current release's 
   identical.
 - **Manager-pushed upgrades (WPK) install the upstream Wazuh agent and undo the branding.** Upgrade
   by shipping a new Vindex package instead, or build Vindex WPKs (`packages/wpk`).
-- **Sysmon is downloaded at install time** from Sysinternals and must carry a valid Microsoft
-  signature. It is not bundled, because the Sysinternals licence restricts redistribution. Offline
-  sites pass `SYSMON_ZIP=<path to Sysmon.zip>`; `SYSMON=required` makes a missing Sysmon fail the
-  install.
+- **Sysmon is never bundled in the MSI** (the Sysinternals licence restricts redistribution). When
+  Sysmon is absent, `vindex-endpoint-setup.ps1` prefers the Windows-native `Sysmon` optional
+  feature on Windows 11 / Server 2025 when present (`Get-WindowsOptionalFeature` /
+  `Enable-WindowsOptionalFeature -NoRestart`), verifies Microsoft's Authenticode signature on the
+  binary, and applies `sysmon-baseline.xml`. On OS builds without the native feature (or if
+  enabling it is unavailable), it falls back unchanged to `SYSMON_ZIP=<path to Sysmon.zip>` or an
+  Authenticode-verified Sysinternals download (`O=Microsoft Corporation`). When Sysmon is already
+  present, its configuration is left alone unless `SYSMON_CONFIG=replace` is passed; `SYSMON=required`
+  makes a missing Sysmon fail the install.
 - **macOS:** one package per architecture, because both official components share one identifier.
   The console needs an arm64/Intel choice, or a universal package as follow-up work. Full Disk
   Access for the agent is granted by the customer or through an MDM privacy profile.
