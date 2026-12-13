@@ -24,7 +24,7 @@ use vindex_ar_win32::{
 
 pub const PERSISTENCE_DEADLINE_SECS: u64 = 20;
 pub const MAX_POSTURE_HASH_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ENRICHED_BINARIES: usize = 192;
+const MAX_ENRICHED_BINARIES: usize = 640;
 const MAX_TASKS_RETURNED: usize = 128;
 const MAX_SERVICES_RETURNED: usize = 256;
 const MAX_AUTORUNS_RETURNED: usize = 128;
@@ -220,6 +220,15 @@ impl<'a> BinaryEnricher<'a> {
         prepopulated: Option<BinaryIdentity>,
         raw_spec: &str,
     ) -> Option<BinaryIdentityReceipt> {
+        self.enrich_with_hash_policy(prepopulated, raw_spec, true)
+    }
+
+    pub(crate) fn enrich_with_hash_policy(
+        &mut self,
+        prepopulated: Option<BinaryIdentity>,
+        raw_spec: &str,
+        hash_ms_windows: bool,
+    ) -> Option<BinaryIdentityReceipt> {
         if let Some(existing) = prepopulated {
             return Some(binary_from_snapshot(existing));
         }
@@ -258,9 +267,16 @@ impl<'a> BinaryEnricher<'a> {
         let receipt = match self.host.open_verified_file(&resolved) {
             Ok((mut file, final_path)) if final_path.eq_ignore_ascii_case(&resolved) => {
                 let auth = self.host.verify_authenticode(&resolved, Some(&file));
-                let _ = file.seek(SeekFrom::Start(0));
-                let sha256 =
-                    stream_sha256_bounded(&mut file, MAX_POSTURE_HASH_BYTES, self.deadline).ok();
+                let skip_hash = !hash_ms_windows
+                    && is_microsoft_signed_valid(auth.status, &auth.signer_subject)
+                    && is_windows_system_path(&resolved)
+                    && !is_lolbin_path(&resolved);
+                let sha256 = if skip_hash {
+                    None
+                } else {
+                    let _ = file.seek(SeekFrom::Start(0));
+                    stream_sha256_bounded(&mut file, MAX_POSTURE_HASH_BYTES, self.deadline).ok()
+                };
                 BinaryIdentityReceipt {
                     path: sanitize_field(&resolved, 384),
                     sha256,
@@ -295,18 +311,67 @@ impl<'a> BinaryEnricher<'a> {
     }
 }
 
+fn is_confirmed_adverse(bin: &Option<BinaryIdentityReceipt>) -> bool {
+    match bin {
+        Some(b) => !binary_is_valid(bin) && b.signature_status != "deadline_skipped",
+        None => false,
+    }
+}
+
+fn service_pre_priority(entry: &ServiceEntry) -> u8 {
+    let dll = entry.service_dll.trim();
+    if !dll.is_empty() {
+        if is_unc_path(dll) {
+            return 0;
+        }
+        let resolved = extract_windows_binary_path(dll, r"C:\Windows");
+        if resolved.as_deref().is_none_or(|p| !is_windows_system_path(p)) {
+            return 0;
+        }
+    }
+    let img = entry.image_path.trim();
+    if !img.is_empty() {
+        if is_unc_path(img) {
+            return 1;
+        }
+        let resolved = extract_windows_binary_path(img, r"C:\Windows");
+        if resolved.as_deref().is_none_or(|p| !is_windows_system_path(p)) {
+            return 1;
+        }
+    }
+    if !dll.is_empty() {
+        2
+    } else {
+        3
+    }
+}
+
 fn build_task_receipts(
-    entries: Vec<ScheduledTaskEntry>,
+    mut entries: Vec<ScheduledTaskEntry>,
     include_ms: bool,
     enricher: &mut BinaryEnricher<'_>,
 ) -> (Vec<ScheduledTaskReceipt>, bool) {
+    // Enrich custom (non-\Microsoft\) tasks before built-in Windows tasks.
+    entries.sort_by_key(|e| {
+        let is_ms = e.task_path.to_ascii_lowercase().starts_with(r"\microsoft\");
+        let is_com_only = e.command.trim().is_empty() && !e.com_clsid.trim().is_empty();
+        (u8::from(is_ms), u8::from(is_com_only), e.task_path.to_ascii_lowercase())
+    });
     let mut out = Vec::new();
     for entry in entries {
-        let bin = enricher.enrich(entry.binary, &entry.command);
         let is_ms_builtin_path = entry
             .task_path
             .to_ascii_lowercase()
             .starts_with(r"\microsoft\");
+        let is_com_only = entry.command.trim().is_empty() && !entry.com_clsid.trim().is_empty();
+        if !include_ms && is_ms_builtin_path && is_com_only {
+            continue;
+        }
+        let bin = enricher.enrich_with_hash_policy(
+            entry.binary,
+            &entry.command,
+            include_ms || !is_ms_builtin_path,
+        );
         let cmd_lolbin = bin
             .as_ref()
             .map(|b| is_lolbin_path(&b.path))
@@ -335,15 +400,20 @@ fn build_task_receipts(
         });
     }
     out.sort_by_key(|t| {
-        let tier = if !binary_is_valid(&t.binary)
-            || !t.task_path.to_ascii_lowercase().starts_with(r"\microsoft\")
+        let is_ms = t.task_path.to_ascii_lowercase().starts_with(r"\microsoft\");
+        let is_com_only = t.command.is_empty() && !t.com_clsid.is_empty();
+        let tier = if !is_ms {
+            0u8
+        } else if is_confirmed_adverse(&t.binary)
             || t.binary.as_ref().is_some_and(|b| is_lolbin_path(&b.path))
         {
-            0u8
-        } else if !binary_is_ms_valid(&t.binary) {
             1u8
-        } else {
+        } else if !is_com_only && !binary_is_ms_valid(&t.binary) {
             2u8
+        } else if !is_com_only {
+            3u8
+        } else {
+            4u8
         };
         (tier, t.task_path.to_ascii_lowercase())
     });
@@ -353,17 +423,23 @@ fn build_task_receipts(
 }
 
 fn build_service_receipts(
-    entries: Vec<ServiceEntry>,
+    mut entries: Vec<ServiceEntry>,
     include_ms: bool,
     enricher: &mut BinaryEnricher<'_>,
 ) -> (Vec<ServiceReceipt>, bool) {
+    // Pre-sort so custom/non-Windows ServiceDlls and ImagePaths enrich BEFORE OS drivers.
+    entries.sort_by_key(|e| (service_pre_priority(e), e.name.to_ascii_lowercase()));
     let mut out = Vec::new();
     for entry in entries {
-        let img_bin = enricher.enrich(entry.binary, &entry.image_path);
+        let img_bin = enricher.enrich_with_hash_policy(
+            entry.binary,
+            &entry.image_path,
+            include_ms || !entry.service_dll.trim().is_empty(),
+        );
         let dll_bin = if entry.service_dll.trim().is_empty() && entry.service_dll_binary.is_none() {
             None
         } else {
-            enricher.enrich(entry.service_dll_binary, &entry.service_dll)
+            enricher.enrich_with_hash_policy(entry.service_dll_binary, &entry.service_dll, include_ms)
         };
         let img_ms_win = binary_is_ms_valid(&img_bin)
             && img_bin
@@ -393,14 +469,11 @@ fn build_service_receipts(
         });
     }
     out.sort_by_key(|s| {
-        let has_bad_dll = s.service_dll_binary.is_some() && !binary_is_valid(&s.service_dll_binary);
-        let has_non_ms_dll =
-            s.service_dll_binary.is_some() && !binary_is_ms_valid(&s.service_dll_binary);
-        let tier = if has_bad_dll {
+        let tier = if is_confirmed_adverse(&s.service_dll_binary) {
             0u8
-        } else if !binary_is_valid(&s.binary) {
+        } else if is_confirmed_adverse(&s.binary) {
             1u8
-        } else if has_non_ms_dll {
+        } else if s.service_dll_binary.is_some() && !binary_is_ms_valid(&s.service_dll_binary) {
             2u8
         } else if !binary_is_ms_valid(&s.binary) {
             3u8
@@ -507,27 +580,25 @@ fn trim_persistence_to_budget(body: &mut ArReceiptBody, has_hmac: bool) {
         return;
     }
     while canonical_body_len(body) > budget {
+        let svcs_len = body.services.as_ref().map_or(0, Vec::len);
+        let tasks_len = body.tasks.as_ref().map_or(0, Vec::len);
+        let autos_len = body.autoruns.as_ref().map_or(0, Vec::len);
         let mut popped = false;
-        if let Some(svcs) = body.services.as_mut() {
-            if svcs.len() > 8 {
+        // Proportional trimming above floor=8 so neither tasks nor services starve the other.
+        if svcs_len > 8 && svcs_len >= tasks_len && svcs_len >= autos_len {
+            if let Some(svcs) = body.services.as_mut() {
                 svcs.pop();
                 popped = true;
             }
-        }
-        if !popped {
+        } else if tasks_len > 8 && tasks_len >= autos_len {
             if let Some(tasks) = body.tasks.as_mut() {
-                if tasks.len() > 8 {
-                    tasks.pop();
-                    popped = true;
-                }
+                tasks.pop();
+                popped = true;
             }
-        }
-        if !popped {
+        } else if autos_len > 8 {
             if let Some(autos) = body.autoruns.as_mut() {
-                if autos.len() > 8 {
-                    autos.pop();
-                    popped = true;
-                }
+                autos.pop();
+                popped = true;
             }
         }
         if !popped {
@@ -697,7 +768,8 @@ mod posture_tests {
             None
         }
         fn verify_authenticode(&self, path: &str, _open_handle: Option<&File>) -> AuthenticodeInfo {
-            if path.to_ascii_lowercase().contains("svchost.exe") {
+            let lower = path.to_ascii_lowercase();
+            if lower.contains("svchost.exe") || lower.contains(r"\windows\system32\drivers\") {
                 AuthenticodeInfo {
                     status: "Valid",
                     signer_subject: "CN=Microsoft Windows, O=Microsoft Corporation".to_string(),
@@ -992,5 +1064,97 @@ mod posture_tests {
         let reassembled: Value = serde_json::from_slice(&raw_payload).unwrap();
         assert_eq!(reassembled["soc_ar"], "inventory_persistence");
         assert!(reassembled["services"].as_array().unwrap().len() >= 50);
+    }
+
+    #[test]
+    fn non_ms_services_and_tasks_not_starved_by_os_baselines() {
+        let tmp_dir = std::env::temp_dir().join(format!("vindex-ar2-starve-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let dummy_bin = tmp_dir.join("unsigned.dll");
+        std::fs::write(&dummy_bin, b"MZ-unsigned-lab-dll").unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..150 {
+            tasks.push(ScheduledTaskEntry {
+                task_path: format!(r"\Microsoft\Windows\Baseline\ComTask_{i:03}"),
+                command: String::new(),
+                arguments: String::new(),
+                working_dir: String::new(),
+                user_id: "SYSTEM".to_string(),
+                run_level: "LeastPrivilege".to_string(),
+                com_clsid: format!("{{00000000-0000-0000-0000-{i:012}}}"),
+                enabled: true,
+                binary: None,
+            });
+        }
+        tasks.push(ScheduledTaskEntry {
+            task_path: r"\VindexLabTask".to_string(),
+            command: r"C:\Windows\System32\cmd.exe".to_string(),
+            arguments: "/c echo ok".to_string(),
+            working_dir: String::new(),
+            user_id: "SYSTEM".to_string(),
+            run_level: "HighestAvailable".to_string(),
+            com_clsid: String::new(),
+            enabled: true,
+            binary: None,
+        });
+
+        let mut services = Vec::new();
+        for i in 0..260 {
+            services.push(ServiceEntry {
+                name: format!("AaaOsDriver_{i:03}"),
+                display_name: format!("OS Driver {i:03}"),
+                image_path: format!(r"C:\Windows\System32\drivers\drv_{i:03}.sys"),
+                service_dll: String::new(),
+                start_type: "demand".to_string(),
+                service_type: "kernel_driver".to_string(),
+                object_name: String::new(),
+                binary: None,
+                service_dll_binary: None,
+            });
+        }
+        services.push(ServiceEntry {
+            name: "ZzzLabUnsignedDllSvc".to_string(),
+            display_name: "Lab Unsigned ServiceDll".to_string(),
+            image_path: r"C:\Windows\System32\svchost.exe -k netsvcs".to_string(),
+            service_dll: r"C:\vindex-ar-lab\tmp\lab_unsigned_svc.dll".to_string(),
+            start_type: "demand".to_string(),
+            service_type: "win32_share_process".to_string(),
+            object_name: "LocalSystem".to_string(),
+            binary: None,
+            service_dll_binary: None,
+        });
+
+        let host = FakePostureHost {
+            persistence: PersistenceInventorySnapshot {
+                tasks,
+                services,
+                ..Default::default()
+            },
+            open_calls: Cell::new(0),
+            sample_file: Some(dummy_bin),
+        };
+        let target = InventoryPersistenceTarget {
+            scope: PersistenceScopeKind::All,
+            include_microsoft_signed: false,
+        };
+        let verified = fake_verified(
+            CompiledAction::InventoryPersistence(target),
+            "scope=all,include_microsoft_signed=0",
+        );
+        let key = [0x22u8; 32];
+        let out = run_inventory_persistence(&verified, "alert-starve", target, &host, Some(&key));
+        assert!(out.ok);
+        let parsed: Value = serde_json::from_str(&out.receipt_lines[0]).unwrap();
+        let out_tasks = parsed["tasks"].as_array().unwrap();
+        assert_eq!(out_tasks.len(), 1);
+        assert_eq!(out_tasks[0]["task_path"], r"\VindexLabTask");
+        let out_svcs = parsed["services"].as_array().unwrap();
+        assert_eq!(out_svcs.len(), 1);
+        assert_eq!(out_svcs[0]["name"], "ZzzLabUnsignedDllSvc");
+        assert_eq!(out_svcs[0]["service_dll_binary"]["signature_status"], "NotSigned");
+        assert!(out_svcs[0]["service_dll_binary"]["sha256"].as_str().unwrap().len() == 64);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
