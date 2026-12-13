@@ -170,6 +170,8 @@ fn is_lolbin_path(path: &str) -> bool {
 fn is_windows_system_path(path: &str) -> bool {
     let low = path.to_ascii_lowercase();
     low.starts_with(r"c:\windows\")
+        || low.starts_with(r"c:\program files\")
+        || low.starts_with(r"c:\program files (x86)\")
 }
 
 pub(crate) fn binary_from_snapshot(id: BinaryIdentity) -> BinaryIdentityReceipt {
@@ -278,7 +280,7 @@ impl<'a> BinaryEnricher<'a> {
                     stream_sha256_bounded(&mut file, MAX_POSTURE_HASH_BYTES, self.deadline).ok()
                 };
                 BinaryIdentityReceipt {
-                    path: sanitize_field(&resolved, 384),
+                    path: sanitize_field(&final_path, 384),
                     sha256,
                     signature_status: auth.status.to_string(),
                     signature_state_id: authenticode_state_id(auth.status),
