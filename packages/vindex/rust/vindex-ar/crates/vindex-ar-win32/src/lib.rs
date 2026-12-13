@@ -31,10 +31,12 @@ pub use file_walk::{
 pub use harden::harden_process;
 pub use hunt_os::{
     collect_linux_persistence_in, decode_xml_bytes, discover_linux_hunt_roots_in,
-    extract_iis_module_entries, extract_task_xml_action, is_excluded_linux_top_dir,
-    is_excluded_windows_top_dir, order_hunt_roots, summarize_authorized_keys_no_body,
-    HuntDiscoveryResult, HuntPersistenceEntry, HuntPersistenceResult, HuntProcessEntry,
-    HuntRootSpec, LINUX_OS_TOP_LEVEL_EXCLUDES, WINDOWS_OS_TOP_LEVEL_EXCLUDES,
+    extract_iis_module_entries, extract_iis_module_entries_checked, extract_task_xml_action,
+    is_excluded_linux_top_dir, is_excluded_windows_top_dir, order_hunt_roots,
+    summarize_authorized_keys_checked, summarize_authorized_keys_no_body, HuntDiscoveryResult,
+    HuntPersistenceEntry, HuntPersistenceResult, HuntProcessEntry, HuntRootSpec,
+    LINUX_OS_TOP_LEVEL_EXCLUDES, MAX_PERSIST_FILE_BYTES, MAX_PERSIST_TOTAL_BYTES,
+    WINDOWS_OS_TOP_LEVEL_EXCLUDES,
 };
 #[cfg(not(windows))]
 pub use hunt_os::{

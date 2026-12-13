@@ -281,7 +281,10 @@ fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
 /// entries from IIS `applicationHost.config` (or `web.config`).
 /// Hard security invariant: NEVER reads or emits `<machineKey>`, `<connectionStrings>`,
 /// or `<appSettings>` sections.
-pub fn extract_iis_module_entries(xml: &str, config_path: &str) -> Vec<HuntPersistenceEntry> {
+pub fn extract_iis_module_entries_checked(
+    xml: &str,
+    config_path: &str,
+) -> (Vec<HuntPersistenceEntry>, bool) {
     let mut out = Vec::new();
     for (section, attr_key) in [
         ("globalModules", "image"),
@@ -309,21 +312,25 @@ pub fn extract_iis_module_entries(xml: &str, config_path: &str) -> Vec<HuntPersi
                     .or_else(|| extract_xml_attr(tag, "image"))
                     .unwrap_or("");
                 if !name.is_empty() || !target.is_empty() {
+                    if out.len() >= 128 {
+                        return (out, true);
+                    }
                     out.push(HuntPersistenceEntry {
                         subtype: "iis_module",
                         location: format!("{config_path}#{section}/{name}"),
                         detail: format!("name={name} {attr_key}={target}"),
                     });
-                    if out.len() >= 128 {
-                        return out;
-                    }
                 }
                 inner = &tag_rest[tag_end + 1..];
             }
             cursor = &after[end + close.len()..];
         }
     }
-    out
+    (out, false)
+}
+
+pub fn extract_iis_module_entries(xml: &str, config_path: &str) -> Vec<HuntPersistenceEntry> {
+    extract_iis_module_entries_checked(xml, config_path).0
 }
 
 /// Discover Linux hunt roots relative to an arbitrary root directory (`/` in production,
@@ -472,9 +479,13 @@ pub fn discover_linux_hunt_roots_in(
     result
 }
 
-const MAX_PERSIST_FILE_BYTES: u64 = 16_384;
+/// Per-file read bound for persistence files (256 KiB; AR2-2 raises past 16 KiB while
+/// keeping memory strictly bounded and marking `persist_file_cap` whenever exceeded).
+pub const MAX_PERSIST_FILE_BYTES: u64 = 256 * 1024;
+/// Total in-memory persistence payload cap across all entries (8 MiB; N7).
+pub const MAX_PERSIST_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
-fn read_small_text_no_symlink(path: &Path, max_bytes: u64) -> Result<String, &'static str> {
+fn read_small_text_no_symlink(path: &Path, max_bytes: u64) -> Result<(String, bool), &'static str> {
     use std::io::Read;
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -497,15 +508,21 @@ fn read_small_text_no_symlink(path: &Path, max_bytes: u64) -> Result<String, &'s
         }
     }
     let mut buf = Vec::new();
-    file.take(max_bytes)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|_| "persist_unreadable")?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let truncated = (buf.len() as u64) > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
+    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
 
-/// Summarize an `authorized_keys` file WITHOUT ever returning raw SSH key material (F4).
-pub fn summarize_authorized_keys_no_body(raw: &str) -> String {
+/// Summarize an `authorized_keys` file WITHOUT ever returning raw SSH key material (F4),
+/// returning `(summary, truncated)` so > 16 keys is never silently dropped.
+pub fn summarize_authorized_keys_checked(raw: &str) -> (String, bool) {
     let mut count = 0usize;
+    let mut truncated = false;
     let mut summaries: Vec<String> = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -514,6 +531,7 @@ pub fn summarize_authorized_keys_no_body(raw: &str) -> String {
         }
         count += 1;
         if summaries.len() >= 16 {
+            truncated = true;
             continue;
         }
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -542,15 +560,24 @@ pub fn summarize_authorized_keys_no_body(raw: &str) -> String {
         summaries.push(summary);
     }
     if count == 0 {
-        return String::new();
+        return (String::new(), false);
     }
-    format!("authorized_keys_entries={count}; {}", summaries.join(" | "))
+    (
+        format!("authorized_keys_entries={count}; {}", summaries.join(" | ")),
+        truncated,
+    )
+}
+
+/// Summarize an `authorized_keys` file WITHOUT ever returning raw SSH key material (F4).
+pub fn summarize_authorized_keys_no_body(raw: &str) -> String {
+    summarize_authorized_keys_checked(raw).0
 }
 
 struct PersistCollector {
     deadline: Instant,
     max_items: usize,
     out: Vec<HuntPersistenceEntry>,
+    total_bytes: usize,
     scanned: usize,
     truncated: bool,
     deadline_hit: bool,
@@ -564,6 +591,7 @@ impl PersistCollector {
             deadline,
             max_items,
             out: Vec::new(),
+            total_bytes: 0,
             scanned: 0,
             truncated: false,
             deadline_hit: false,
@@ -609,13 +637,24 @@ impl PersistCollector {
         }
         self.scanned += 1;
         match read_small_text_no_symlink(path, MAX_PERSIST_FILE_BYTES) {
-            Ok(txt) => {
-                let detail = if subtype == "ssh_authorized_keys" {
-                    summarize_authorized_keys_no_body(&txt)
+            Ok((txt, file_trunc)) => {
+                if file_trunc {
+                    self.record_skip("persist_file_cap", &path.to_string_lossy());
+                }
+                let (detail, summary_trunc) = if subtype == "ssh_authorized_keys" {
+                    summarize_authorized_keys_checked(&txt)
                 } else {
-                    txt
+                    (txt, false)
                 };
+                if summary_trunc {
+                    self.record_skip("persist_file_cap", &path.to_string_lossy());
+                }
                 if !detail.is_empty() {
+                    if self.total_bytes.saturating_add(detail.len()) > MAX_PERSIST_TOTAL_BYTES {
+                        self.record_skip("persist_byte_cap", &path.to_string_lossy());
+                        return;
+                    }
+                    self.total_bytes = self.total_bytes.saturating_add(detail.len());
                     self.out.push(HuntPersistenceEntry {
                         subtype,
                         location: path.to_string_lossy().into_owned(),
@@ -715,45 +754,57 @@ pub fn collect_linux_persistence_in(
     }
 
     let home_dir = fs_root.join("home");
-    if let Ok(meta) = fs::symlink_metadata(&home_dir) {
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            match fs::read_dir(&home_dir) {
-                Ok(entries) => {
-                    let mut users: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                    users.sort();
-                    if users.len() > 16 {
-                        for dropped in users.iter().skip(16).take(8) {
-                            acc.record_skip("user_dir_cap", &dropped.to_string_lossy());
-                        }
-                    }
-                    for user_dir in users.into_iter().take(16) {
-                        if Instant::now() >= acc.deadline {
-                            acc.deadline_hit = true;
-                            acc.truncated = true;
-                            break;
-                        }
-                        let Ok(umeta) = fs::symlink_metadata(&user_dir) else {
-                            acc.record_skip("persist_unreadable", &user_dir.to_string_lossy());
-                            continue;
-                        };
-                        if umeta.file_type().is_symlink() {
-                            acc.record_skip("reparse_skipped", &user_dir.to_string_lossy());
-                            continue;
-                        }
-                        if !umeta.is_dir() {
-                            continue;
-                        }
-                        acc.push_file(&user_dir.join(".ssh/authorized_keys"), "ssh_authorized_keys");
-                        acc.push_dir(&user_dir.join(".config/systemd/user"), "systemd_user_unit");
-                        for dot in [".bashrc", ".profile"] {
-                            acc.push_file(&user_dir.join(dot), "shell_profile");
-                        }
+    match fs::symlink_metadata(&home_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            acc.record_skip("reparse_skipped", &home_dir.to_string_lossy());
+        }
+        Ok(meta) if meta.is_dir() => match fs::read_dir(&home_dir) {
+            Ok(entries) => {
+                let mut users: Vec<PathBuf> = Vec::new();
+                for entry_res in entries {
+                    match entry_res {
+                        Ok(e) => users.push(e.path()),
+                        Err(_) => acc.record_skip("persist_unreadable", &home_dir.to_string_lossy()),
                     }
                 }
-                Err(_) => {
-                    acc.record_skip("persist_unreadable", &home_dir.to_string_lossy());
+                users.sort();
+                if users.len() > 16 {
+                    for dropped in users.iter().skip(16).take(8) {
+                        acc.record_skip("user_dir_cap", &dropped.to_string_lossy());
+                    }
+                }
+                for user_dir in users.into_iter().take(16) {
+                    if Instant::now() >= acc.deadline {
+                        acc.deadline_hit = true;
+                        acc.truncated = true;
+                        break;
+                    }
+                    let Ok(umeta) = fs::symlink_metadata(&user_dir) else {
+                        acc.record_skip("persist_unreadable", &user_dir.to_string_lossy());
+                        continue;
+                    };
+                    if umeta.file_type().is_symlink() {
+                        acc.record_skip("reparse_skipped", &user_dir.to_string_lossy());
+                        continue;
+                    }
+                    if !umeta.is_dir() {
+                        continue;
+                    }
+                    acc.push_file(&user_dir.join(".ssh/authorized_keys"), "ssh_authorized_keys");
+                    acc.push_dir(&user_dir.join(".config/systemd/user"), "systemd_user_unit");
+                    for dot in [".bashrc", ".profile"] {
+                        acc.push_file(&user_dir.join(dot), "shell_profile");
+                    }
                 }
             }
+            Err(_) => {
+                acc.record_skip("persist_unreadable", &home_dir.to_string_lossy());
+            }
+        },
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            acc.record_skip("persist_unreadable", &home_dir.to_string_lossy());
         }
     }
 
@@ -806,10 +857,11 @@ mod imp {
                 .unwrap_or_default();
             let cmd = read_small_text_no_symlink(&pdir.join("cmdline"), 2_048)
                 .ok()
-                .map(|s| s.replace('\0', " ").trim().to_string())
+                .map(|(s, _)| s.replace('\0', " ").trim().to_string())
                 .unwrap_or_default();
-            let status =
-                read_small_text_no_symlink(&pdir.join("status"), 2_048).unwrap_or_default();
+            let status = read_small_text_no_symlink(&pdir.join("status"), 2_048)
+                .map(|(s, _)| s)
+                .unwrap_or_default();
             let mut comm = String::new();
             let mut ppid = 0u32;
             for line in status.lines() {

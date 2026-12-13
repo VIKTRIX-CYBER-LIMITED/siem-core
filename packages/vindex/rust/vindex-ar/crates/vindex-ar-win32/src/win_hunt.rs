@@ -1,8 +1,8 @@
 use crate::file_walk::open_verified_disk_file;
 use crate::hunt_os::{
-    decode_xml_bytes, extract_iis_module_entries, extract_task_xml_action,
+    decode_xml_bytes, extract_iis_module_entries_checked, extract_task_xml_action,
     is_excluded_windows_top_dir, mtime_secs, order_hunt_roots, HuntDiscoveryResult,
-    HuntPersistenceEntry, HuntPersistenceResult, HuntProcessEntry,
+    HuntPersistenceEntry, HuntPersistenceResult, HuntProcessEntry, MAX_PERSIST_TOTAL_BYTES,
 };
 use crate::process::{collect_toolhelp_entries, query_image_and_cmdline_safe};
 use crate::util::to_wide;
@@ -719,30 +719,91 @@ fn collect_startup_folders(
     }
 }
 
+fn push_win_persist_entry(
+    out: &mut Vec<HuntPersistenceEntry>,
+    total_bytes: &mut usize,
+    max_items: usize,
+    entry: HuntPersistenceEntry,
+    truncated: &mut bool,
+    skipped_scopes: &mut Vec<String>,
+) -> bool {
+    if out.len() >= max_items {
+        *truncated = true;
+        if skipped_scopes.len() < 32 {
+            skipped_scopes.push(format!("persistence_cap:{}", entry.location));
+        }
+        return false;
+    }
+    let add = entry.location.len().saturating_add(entry.detail.len());
+    if total_bytes.saturating_add(add) > MAX_PERSIST_TOTAL_BYTES {
+        *truncated = true;
+        if skipped_scopes.len() < 32 {
+            skipped_scopes.push(format!("persist_byte_cap:{}", entry.location));
+        }
+        return false;
+    }
+    *total_bytes = total_bytes.saturating_add(add);
+    out.push(entry);
+    true
+}
+
 fn collect_iis_config_persistence(
     max_items: usize,
     out: &mut Vec<HuntPersistenceEntry>,
+    total_bytes: &mut usize,
     scanned: &mut usize,
     truncated: &mut bool,
+    skipped_scopes: &mut Vec<String>,
 ) {
     let iis_cfg = format!(r"{}\System32\inetsrv\config\applicationHost.config", windows_system_root());
-    let Ok((file, final_path)) = open_verified_disk_file(&iis_cfg) else {
-        return;
+    let (file, final_path) = match open_verified_disk_file(&iis_cfg) {
+        Ok(pair) => pair,
+        Err("path_missing") => return,
+        Err(_) => {
+            *truncated = true;
+            if skipped_scopes.len() < 32 {
+                skipped_scopes.push(format!("persist_unreadable:{iis_cfg}"));
+            }
+            return;
+        }
     };
     if !final_path.eq_ignore_ascii_case(&iis_cfg) {
+        *truncated = true;
+        if skipped_scopes.len() < 32 {
+            skipped_scopes.push(format!("reparse_skipped:{iis_cfg}"));
+        }
         return;
     }
     let mut buf = Vec::new();
-    if file.take(MAX_IIS_CONFIG_BYTES).read_to_end(&mut buf).is_err() {
+    if file
+        .take(MAX_IIS_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        *truncated = true;
+        if skipped_scopes.len() < 32 {
+            skipped_scopes.push(format!("persist_unreadable:{iis_cfg}"));
+        }
         return;
     }
+    if (buf.len() as u64) > MAX_IIS_CONFIG_BYTES {
+        buf.truncate(MAX_IIS_CONFIG_BYTES as usize);
+        *truncated = true;
+        if skipped_scopes.len() < 32 {
+            skipped_scopes.push(format!("persist_file_cap:{iis_cfg}"));
+        }
+    }
     let xml = decode_xml_bytes(&buf);
-    for entry in extract_iis_module_entries(&xml, &iis_cfg) {
+    let (entries, mods_trunc) = extract_iis_module_entries_checked(&xml, &iis_cfg);
+    if mods_trunc {
+        *truncated = true;
+        if skipped_scopes.len() < 32 {
+            skipped_scopes.push(format!("persist_dir_cap:{iis_cfg}"));
+        }
+    }
+    for entry in entries {
         *scanned += 1;
-        if out.len() < max_items {
-            out.push(entry);
-        } else {
-            *truncated = true;
+        if !push_win_persist_entry(out, total_bytes, max_items, entry, truncated, skipped_scopes) {
             break;
         }
     }
@@ -757,6 +818,7 @@ fn walk_tasks_dir(
     max_items: usize,
     task_files: &mut usize,
     out: &mut Vec<HuntPersistenceEntry>,
+    total_bytes: &mut usize,
     scanned: &mut usize,
     truncated: &mut bool,
     deadline_hit: &mut bool,
@@ -841,6 +903,7 @@ fn walk_tasks_dir(
                 max_items,
                 task_files,
                 out,
+                total_bytes,
                 scanned,
                 truncated,
                 deadline_hit,
@@ -859,30 +922,43 @@ fn walk_tasks_dir(
                 }
             };
             let mut bytes = Vec::new();
-            if f.take(MAX_TASK_XML_BYTES).read_to_end(&mut bytes).is_err() {
+            if f.take(MAX_TASK_XML_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
                 *truncated = true;
                 if skipped_scopes.len() < 32 {
                     skipped_scopes.push(format!("persist_unreadable:{}", p.display()));
                 }
                 continue;
             }
+            if (bytes.len() as u64) > MAX_TASK_XML_BYTES {
+                bytes.truncate(MAX_TASK_XML_BYTES as usize);
+                *truncated = true;
+                if skipped_scopes.len() < 32 {
+                    skipped_scopes.push(format!("persist_file_cap:{}", p.display()));
+                }
+            }
             let xml = decode_xml_bytes(&bytes);
             if let Some((cmd, args)) = extract_task_xml_action(&xml) {
                 *scanned += 1;
-                if out.len() < max_items {
-                    let detail = if args.is_empty() {
-                        cmd
-                    } else {
-                        format!("{cmd} {args}")
-                    };
-                    out.push(HuntPersistenceEntry {
+                let detail = if args.is_empty() {
+                    cmd
+                } else {
+                    format!("{cmd} {args}")
+                };
+                push_win_persist_entry(
+                    out,
+                    total_bytes,
+                    max_items,
+                    HuntPersistenceEntry {
                         subtype: "scheduled_task",
                         location: child_rel,
                         detail,
-                    });
-                } else {
-                    *truncated = true;
-                }
+                    },
+                    truncated,
+                    skipped_scopes,
+                );
             }
         }
     }
@@ -947,6 +1023,7 @@ fn collect_services_persistence(
 
 pub fn collect_hunt_persistence(deadline: Instant, max_items: usize) -> HuntPersistenceResult {
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     let mut scanned = 0usize;
     let mut truncated = false;
     let mut deadline_hit = false;
@@ -970,7 +1047,14 @@ pub fn collect_hunt_persistence(deadline: Instant, max_items: usize) -> HuntPers
         &mut deadline_hit,
         &mut skipped_scopes,
     );
-    collect_iis_config_persistence(max_items, &mut out, &mut scanned, &mut truncated);
+    collect_iis_config_persistence(
+        max_items,
+        &mut out,
+        &mut total_bytes,
+        &mut scanned,
+        &mut truncated,
+        &mut skipped_scopes,
+    );
     let mut task_files = 0usize;
     let tasks_root = PathBuf::from(format!(r"{}\System32\Tasks", windows_system_root()));
     walk_tasks_dir(
@@ -981,6 +1065,7 @@ pub fn collect_hunt_persistence(deadline: Instant, max_items: usize) -> HuntPers
         max_items,
         &mut task_files,
         &mut out,
+        &mut total_bytes,
         &mut scanned,
         &mut truncated,
         &mut deadline_hit,
@@ -1003,7 +1088,13 @@ pub fn collect_hunt_persistence(deadline: Instant, max_items: usize) -> HuntPers
                     "reparse_skipped" => "reparse_skipped",
                     "user_dir_cap" => "user_dir_cap",
                     "persist_dir_cap" => "persist_dir_cap",
+                    "persist_file_cap" => "persist_file_cap",
+                    "persist_byte_cap" => "persist_byte_cap",
                     "persist_unreadable" => "persist_unreadable",
+                    "registry_subkey_cap" => "registry_subkey_cap",
+                    "registry_value_cap" => "registry_value_cap",
+                    "registry_value_size_cap" => "registry_value_size_cap",
+                    "registry_unreadable" => "registry_unreadable",
                     "depth_cap" => "depth_cap",
                     _ => "persistence_cap",
                 };

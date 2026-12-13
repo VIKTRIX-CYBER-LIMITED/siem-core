@@ -405,7 +405,13 @@ fn scan_persistence_phase(
                 "reparse_skipped" => "reparse_skipped",
                 "user_dir_cap" => "user_dir_cap",
                 "persist_dir_cap" => "persist_dir_cap",
+                "persist_file_cap" => "persist_file_cap",
+                "persist_byte_cap" => "persist_byte_cap",
                 "persist_unreadable" => "persist_unreadable",
+                "registry_subkey_cap" => "registry_subkey_cap",
+                "registry_value_cap" => "registry_value_cap",
+                "registry_value_size_cap" => "registry_value_size_cap",
+                "registry_unreadable" => "registry_unreadable",
                 "depth_cap" => "depth_cap",
                 _ => "persistence_cap",
             })
@@ -1041,6 +1047,62 @@ mod r_hunt1_engine_tests {
             assert!(!wire.contains("SuperDbPass99"), "PGPASSWORD leaked for term={term}: {wire}");
             assert!(!wire.contains("user:pw"), "URL creds leaked for term={term}: {wire}");
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ar2_2_persistence_past_16kib_matched_and_past_budget_never_clean() {
+        use vindex_ar_win32::{collect_linux_persistence_in, MAX_PERSIST_FILE_BYTES};
+
+        let base = std::env::temp_dir().join(format!("vindex-ar2-2-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("etc/cron.d")).unwrap();
+
+        // 1) Line at 16 KiB + 1: MUST be found and redacted (not missed by old 16 KiB cap).
+        let mut over16k = String::new();
+        while over16k.len() < 16_384 {
+            over16k.push_str("# padding line past old 16 KiB limit\n");
+        }
+        over16k.push_str("* * * * * root evil-marker --password hunter2\n");
+        fs::write(base.join("etc/cron.d/over16k"), &over16k).unwrap();
+
+        let pers1 = collect_linux_persistence_in(&base, Instant::now() + Duration::from_secs(5), 512);
+        let h1 = TestHost {
+            disc: HuntDiscoveryResult::default(),
+            pers: pers1,
+            limits: HuntLimits::default(),
+            locked_name: None,
+        };
+        let q = HuntQuery { sha256: None, name: None, persist: Some("evil-marker".into()), parent: None, extra_roots: vec![] };
+        let v1 = run_q(&h1, q.clone());
+        assert_eq!(v1["hit_count"], 1, "match past 16 KiB must be found: {v1}");
+        assert_eq!(v1["clean"], false);
+        assert_eq!(v1["status"], "ok");
+        assert!(!v1.to_string().contains("hunter2"), "secret must be redacted");
+
+        // 2) File exceeding MAX_PERSIST_FILE_BYTES (256 KiB) with marker past cap:
+        // MUST set truncated + persist_file_cap + status=partial + clean=false.
+        let _ = fs::remove_file(base.join("etc/cron.d/over16k"));
+        let mut huge = "#".repeat(MAX_PERSIST_FILE_BYTES as usize + 64);
+        huge.push_str("\n* * * * * root evil-marker\n");
+        fs::write(base.join("etc/cron.d/huge"), &huge).unwrap();
+
+        let pers2 = collect_linux_persistence_in(&base, Instant::now() + Duration::from_secs(5), 512);
+        assert!(pers2.truncated);
+        assert!(pers2.truncation_reasons.contains(&"persist_file_cap"));
+        let h2 = TestHost {
+            disc: HuntDiscoveryResult::default(),
+            pers: pers2,
+            limits: HuntLimits::default(),
+            locked_name: None,
+        };
+        let v2 = run_q(&h2, q);
+        assert_eq!(v2["clean"], false, "truncated persistence file can never claim clean=true: {v2}");
+        assert_eq!(v2["status"], "partial");
+        assert_eq!(v2["scan_truncated"], true);
+        assert!(v2["skipped_count"].as_u64().unwrap() >= 1);
+        assert!(v2["truncation_reasons"].as_array().unwrap().iter().any(|r| r == "persist_file_cap"));
+        assert!(v2["skipped_scopes"].as_array().unwrap().iter().any(|s| s.as_str().unwrap_or("").contains("persist_file_cap:") && s.as_str().unwrap_or("").contains("huge")));
         let _ = fs::remove_dir_all(&base);
     }
 }
