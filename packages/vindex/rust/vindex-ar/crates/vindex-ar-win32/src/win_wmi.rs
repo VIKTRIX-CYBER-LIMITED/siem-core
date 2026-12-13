@@ -148,7 +148,8 @@ impl Drop for OwnedBstr {
 }
 
 #[allow(unsafe_code)]
-fn get_bstr_prop(obj: *mut c_void, prop: &str) -> String {
+fn get_bstr_prop(obj: *mut c_void, prop: &str, truncated: &mut bool) -> String {
+    const MAX_WMI_BSTR_UNITS: usize = 4096;
     if obj.is_null() {
         return String::new();
     }
@@ -159,12 +160,18 @@ fn get_bstr_prop(obj: *mut c_void, prop: &str) -> String {
         let vtbl = *(obj as *const *const IWbemClassObjectVtbl);
         let hr = ((*vtbl).get)(obj, wprop.as_ptr(), 0, &mut var, null_mut(), null_mut());
         let mut out = String::new();
-        if hr >= 0 && var.Anonymous.Anonymous.vt == VT_BSTR {
+        if hr < 0 {
+            *truncated = true;
+        } else if var.Anonymous.Anonymous.vt == VT_BSTR {
             let bstr = var.Anonymous.Anonymous.Anonymous.bstrVal;
             if !bstr.is_null() {
                 let len = SysStringLen(bstr) as usize;
-                if len > 0 && len <= 4096 {
-                    let slice = std::slice::from_raw_parts(bstr, len);
+                if len > 0 {
+                    let take = len.min(MAX_WMI_BSTR_UNITS);
+                    if len > MAX_WMI_BSTR_UNITS {
+                        *truncated = true;
+                    }
+                    let slice = std::slice::from_raw_parts(bstr, take);
                     out = String::from_utf16_lossy(slice);
                 }
             }
@@ -180,7 +187,7 @@ fn query_wmi_class(
     wql: &str,
     max_remaining: usize,
     truncated: &mut bool,
-    mut on_object: impl FnMut(*mut c_void),
+    mut on_object: impl FnMut(*mut c_void, &mut bool),
 ) -> Result<(), &'static str> {
     if max_remaining == 0 {
         *truncated = true;
@@ -224,7 +231,7 @@ fn query_wmi_class(
             break;
         }
         seen += 1;
-        on_object(obj.0);
+        on_object(obj.0, truncated);
     }
     Ok(())
 }
@@ -301,12 +308,12 @@ pub fn collect_wmi_subscriptions(
         "SELECT Name, Query, EventNamespace FROM __EventFilter",
         max_entries.saturating_sub(out.len()),
         &mut truncated,
-        |obj| {
+        |obj, trunc| {
             out.push(WmiSubscriptionEntry {
                 kind: "event_filter".to_string(),
-                name: get_bstr_prop(obj, "Name"),
-                query: get_bstr_prop(obj, "Query"),
-                namespace: get_bstr_prop(obj, "EventNamespace"),
+                name: get_bstr_prop(obj, "Name", trunc),
+                query: get_bstr_prop(obj, "Query", trunc),
+                namespace: get_bstr_prop(obj, "EventNamespace", trunc),
                 ..Default::default()
             });
         },
@@ -317,12 +324,12 @@ pub fn collect_wmi_subscriptions(
         "SELECT Name, CommandLineTemplate, ExecutablePath FROM CommandLineEventConsumer",
         max_entries.saturating_sub(out.len()),
         &mut truncated,
-        |obj| {
+        |obj, trunc| {
             out.push(WmiSubscriptionEntry {
                 kind: "command_line_consumer".to_string(),
-                name: get_bstr_prop(obj, "Name"),
-                command_line: get_bstr_prop(obj, "CommandLineTemplate"),
-                executable_path: get_bstr_prop(obj, "ExecutablePath"),
+                name: get_bstr_prop(obj, "Name", trunc),
+                command_line: get_bstr_prop(obj, "CommandLineTemplate", trunc),
+                executable_path: get_bstr_prop(obj, "ExecutablePath", trunc),
                 ..Default::default()
             });
         },
@@ -333,13 +340,13 @@ pub fn collect_wmi_subscriptions(
         "SELECT Name, ScriptingEngine, ScriptFileName, ScriptText FROM ActiveScriptEventConsumer",
         max_entries.saturating_sub(out.len()),
         &mut truncated,
-        |obj| {
+        |obj, trunc| {
             out.push(WmiSubscriptionEntry {
                 kind: "active_script_consumer".to_string(),
-                name: get_bstr_prop(obj, "Name"),
-                scripting_engine: get_bstr_prop(obj, "ScriptingEngine"),
-                script_filename: get_bstr_prop(obj, "ScriptFileName"),
-                command_line: get_bstr_prop(obj, "ScriptText"),
+                name: get_bstr_prop(obj, "Name", trunc),
+                scripting_engine: get_bstr_prop(obj, "ScriptingEngine", trunc),
+                script_filename: get_bstr_prop(obj, "ScriptFileName", trunc),
+                command_line: get_bstr_prop(obj, "ScriptText", trunc),
                 ..Default::default()
             });
         },
@@ -350,11 +357,11 @@ pub fn collect_wmi_subscriptions(
         "SELECT Filter, Consumer FROM __FilterToConsumerBinding",
         max_entries.saturating_sub(out.len()),
         &mut truncated,
-        |obj| {
+        |obj, trunc| {
             out.push(WmiSubscriptionEntry {
                 kind: "filter_to_consumer_binding".to_string(),
-                filter_ref: get_bstr_prop(obj, "Filter"),
-                consumer_ref: get_bstr_prop(obj, "Consumer"),
+                filter_ref: get_bstr_prop(obj, "Filter", trunc),
+                consumer_ref: get_bstr_prop(obj, "Consumer", trunc),
                 ..Default::default()
             });
         },

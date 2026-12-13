@@ -3,13 +3,15 @@
 //! HTTP.sys UrlAclInfo, SslBindingInfo, and live PID-4 / w3wp listeners).
 
 use crate::file_walk::open_verified_disk_file;
-use crate::hunt_os::decode_xml_bytes;
 use crate::network::list_sockets_for_pids;
+use crate::posture_fs::{
+    collect_iis_site_artifacts_with, read_iis_app_host_with, walk_tasks_inventory_with,
+    MAX_POSTURE_SITE_BIN_DLLS, MAX_POSTURE_TASKS,
+};
 use crate::posture_types::{
     expand_known_win_env, is_unc_path, AutorunEntry, DefenderStateSnapshot,
-    HttpSysSslBindingEntry, HttpSysUrlAclEntry, IisHttpSysSnapshot, IisModuleEntry,
-    PersistenceInventorySnapshot, PersistenceScopeKind, ScheduledTaskEntry, ServiceEntry,
-    IIS_KIND_BIN_DLL,
+    HttpSysSslBindingEntry, HttpSysUrlAclEntry, IisHttpSysSnapshot,
+    PersistenceInventorySnapshot, PersistenceScopeKind, ServiceEntry,
 };
 use crate::process::collect_toolhelp_entries;
 use crate::reg_bounds::push_reg_skip;
@@ -19,12 +21,7 @@ use crate::win_reg::{
     open_reg_key_tracked, query_reg_dword, query_reg_string_tracked,
 };
 use crate::win_wmi::collect_wmi_subscriptions;
-use crate::xml_allowlist::{
-    parse_iis_application_host_xml, parse_iis_site_web_config_xml, parse_scheduled_task_xml,
-};
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{LocalFree, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND};
@@ -34,15 +31,10 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, HKEY_USERS};
 
-const MAX_TASKS: usize = 256;
-const MAX_TASK_XML_BYTES: u64 = 65_536;
 const MAX_SERVICES: usize = 1024;
 const MAX_AUTORUNS: usize = 256;
 const MAX_WMI_ENTRIES: usize = 64;
 const MAX_EXCLUSIONS_PER_KIND: usize = 64;
-const MAX_APP_HOST_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_WEB_CONFIG_BYTES: u64 = 1024 * 1024;
-const MAX_SITE_BIN_DLLS: usize = 64;
 const MAX_URL_ACLS: usize = 128;
 const MAX_SSL_BINDINGS: usize = 64;
 const MAX_LISTENERS: usize = 64;
@@ -68,7 +60,11 @@ fn sd_bytes_to_sddl(sd: &[u8], truncated: &mut bool) -> String {
         )
     };
     if ok == 0 || out_ptr.is_null() {
+        *truncated = true;
         return String::new();
+    }
+    if (out_len as usize) > 2048 {
+        *truncated = true;
     }
     let sddl = unsafe {
         let slice = std::slice::from_raw_parts(out_ptr, (out_len as usize).min(2048));
@@ -101,124 +97,6 @@ fn format_service_type(val: Option<u32>) -> String {
         Some(v) if (v & 0x30) != 0 => "win32_service".into(),
         Some(other) => format!("type({other})"),
         None => String::new(),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_tasks_inventory(
-    dir: &Path,
-    rel: &str,
-    depth: usize,
-    deadline: Instant,
-    file_count: &mut usize,
-    out: &mut Vec<ScheduledTaskEntry>,
-    truncated: &mut bool,
-    skipped_scopes: &mut Vec<String>,
-) {
-    if depth > 4 || *file_count >= MAX_TASKS || Instant::now() >= deadline {
-        *truncated = true;
-        if skipped_scopes.len() < 32 {
-            skipped_scopes.push(format!("tasks_cap:{}", dir.display()));
-        }
-        return;
-    }
-    let entries = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(_) => {
-            *truncated = true;
-            if skipped_scopes.len() < 32 {
-                skipped_scopes.push(format!("tasks_unreadable:{}", dir.display()));
-            }
-            return;
-        }
-    };
-    let mut items: Vec<(PathBuf, String, bool)> = Vec::new();
-    for e in entries.flatten() {
-        let p = e.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if is_reparse_metadata(&meta) {
-            *truncated = true;
-            if skipped_scopes.len() < 32 {
-                skipped_scopes.push(format!("reparse_skipped:{}", p.display()));
-            }
-            continue;
-        }
-        let name = e.file_name().to_string_lossy().into_owned();
-        items.push((p, name, meta.is_dir()));
-    }
-    // Non-Microsoft custom task folders first so OS tasks never starve custom persistence.
-    items.sort_by_key(|(_, name, is_dir)| {
-        let is_ms = depth == 0 && name.eq_ignore_ascii_case("Microsoft");
-        (u8::from(is_ms), u8::from(*is_dir), name.to_ascii_lowercase())
-    });
-
-    for (p, name, is_dir) in items {
-        if Instant::now() >= deadline || *file_count >= MAX_TASKS {
-            *truncated = true;
-            return;
-        }
-        let child_rel = if rel.is_empty() {
-            format!(r"\{name}")
-        } else {
-            format!(r"{rel}\{name}")
-        };
-        if is_dir {
-            walk_tasks_inventory(
-                &p,
-                &child_rel,
-                depth + 1,
-                deadline,
-                file_count,
-                out,
-                truncated,
-                skipped_scopes,
-            );
-            continue;
-        }
-        *file_count += 1;
-        let Some(p_str) = p.to_str() else {
-            continue;
-        };
-        let Ok((f, final_path)) = open_verified_disk_file(p_str) else {
-            *truncated = true;
-            if skipped_scopes.len() < 32 {
-                skipped_scopes.push(format!("task_unreadable:{child_rel}"));
-            }
-            continue;
-        };
-        if !final_path.eq_ignore_ascii_case(p_str) {
-            *truncated = true;
-            if skipped_scopes.len() < 32 {
-                skipped_scopes.push(format!("reparse_skipped:{child_rel}"));
-            }
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if f.take(MAX_TASK_XML_BYTES).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        let xml = decode_xml_bytes(&bytes);
-        if let Some(parsed) = parse_scheduled_task_xml(&xml) {
-            if parsed.truncated {
-                *truncated = true;
-                push_reg_skip(skipped_scopes, "task_xml_truncated", &child_rel);
-            }
-            if !parsed.command.is_empty() || !parsed.com_clsid.is_empty() {
-                out.push(ScheduledTaskEntry {
-                    task_path: child_rel,
-                    command: parsed.command,
-                    arguments: parsed.arguments,
-                    working_dir: parsed.working_dir,
-                    user_id: parsed.user_id,
-                    run_level: parsed.run_level,
-                    com_clsid: parsed.com_clsid,
-                    enabled: parsed.enabled,
-                    binary: None,
-                });
-            }
-        }
     }
 }
 
@@ -612,15 +490,18 @@ pub fn collect_persistence_inventory(
     if scope.includes(PersistenceScopeKind::Tasks) {
         let tasks_root = PathBuf::from(format!(r"{}\System32\Tasks", windows_system_root()));
         let mut fcount = 0usize;
-        walk_tasks_inventory(
+        walk_tasks_inventory_with(
             &tasks_root,
             "",
             0,
             deadline,
+            MAX_POSTURE_TASKS,
             &mut fcount,
             &mut snap.tasks,
             &mut snap.truncated,
             &mut snap.skipped_scopes,
+            &open_verified_disk_file,
+            &is_reparse_metadata,
         );
     }
     if scope.includes(PersistenceScopeKind::Services) {
@@ -714,13 +595,26 @@ fn collect_httpsys_ssl_bindings(
     }
 }
 
-fn collect_httpsys_and_iis_listeners() -> (Vec<crate::network::ProcessSocket>, bool) {
+fn collect_httpsys_and_iis_listeners(
+    truncated: &mut bool,
+    skipped_scopes: &mut Vec<String>,
+) -> Vec<crate::network::ProcessSocket> {
     let mut target_pids = vec![4u32]; // Kernel HTTP.sys listens under PID 4 (System).
-    if let Ok(procs) = collect_toolhelp_entries() {
-        for (pid, _ppid, name) in procs {
-            if name.eq_ignore_ascii_case("w3wp.exe") && !target_pids.contains(&pid) {
-                target_pids.push(pid);
+    match collect_toolhelp_entries() {
+        Ok((procs, proc_trunc)) => {
+            if proc_trunc {
+                *truncated = true;
+                push_reg_skip(skipped_scopes, "listeners_proc_cap", "toolhelp");
             }
+            for (pid, _ppid, name) in procs {
+                if name.eq_ignore_ascii_case("w3wp.exe") && !target_pids.contains(&pid) {
+                    target_pids.push(pid);
+                }
+            }
+        }
+        Err(err) => {
+            *truncated = true;
+            push_reg_skip(skipped_scopes, "listeners_proc_unavailable", err);
         }
     }
     match list_sockets_for_pids(&target_pids, MAX_LISTENERS * 2) {
@@ -729,11 +623,18 @@ fn collect_httpsys_and_iis_listeners() -> (Vec<crate::network::ProcessSocket>, b
                 .into_iter()
                 .filter(|s| s.protocol == "tcp" && s.state == "LISTEN")
                 .collect();
-            let capped = trunc || listen_only.len() > MAX_LISTENERS;
+            if trunc || listen_only.len() > MAX_LISTENERS {
+                *truncated = true;
+                push_reg_skip(skipped_scopes, "listeners_cap", "httpsys");
+            }
             listen_only.truncate(MAX_LISTENERS);
-            (listen_only, capped)
+            listen_only
         }
-        Err(_) => (Vec::new(), false),
+        Err(err) => {
+            *truncated = true;
+            push_reg_skip(skipped_scopes, "listeners_unavailable", err);
+            Vec::new()
+        }
     }
 }
 
@@ -744,57 +645,12 @@ pub fn collect_iis_and_httpsys(
     let mut snap = IisHttpSysSnapshot::default();
     let sr = windows_system_root();
     let app_host_path = format!(r"{sr}\System32\inetsrv\config\applicationHost.config");
-
-    match open_verified_disk_file(&app_host_path) {
-        Ok((file, final_path)) => {
-            if !final_path.eq_ignore_ascii_case(&app_host_path) {
-                snap.config_error = Some("reparse_target_mismatch".into());
-                snap.truncated = true;
-            } else if file.metadata().map(|m| m.len()).unwrap_or(0) > MAX_APP_HOST_BYTES {
-                snap.iis_installed = true;
-                snap.config_error = Some("file_too_large".into());
-                snap.truncated = true;
-            } else {
-                snap.iis_installed = true;
-                let mut buf = Vec::new();
-                if file
-                    .take(MAX_APP_HOST_BYTES + 1)
-                    .read_to_end(&mut buf)
-                    .is_ok()
-                {
-                    if (buf.len() as u64) > MAX_APP_HOST_BYTES {
-                        snap.config_error = Some("file_too_large".into());
-                        snap.truncated = true;
-                    } else {
-                        let xml = decode_xml_bytes(&buf);
-                        let parsed = parse_iis_application_host_xml(&xml, max_sites as usize);
-                        if parsed.truncated {
-                            snap.truncated = true;
-                        }
-                        for m in parsed.modules {
-                            snap.modules.push(IisModuleEntry {
-                                scope: m.scope,
-                                kind: m.kind,
-                                name: m.name,
-                                path_or_type: m.path_or_type,
-                                site_name: m.site_name,
-                                binary: None,
-                            });
-                        }
-                        snap.app_pools = parsed.app_pools;
-                        snap.sites = parsed.sites;
-                    }
-                }
-            }
-        }
-        Err("path_missing") => {
-            snap.iis_installed = false;
-        }
-        Err(err) => {
-            snap.config_error = Some(err.to_string());
-            snap.truncated = true;
-        }
-    }
+    read_iis_app_host_with(
+        &app_host_path,
+        max_sites as usize,
+        &mut snap,
+        &open_verified_disk_file,
+    );
 
     // Inspect each site's root web.config + bin\ DLLs (fixed-drive, non-reparse only).
     let sites_clone = snap.sites.clone();
@@ -802,75 +658,28 @@ pub fn collect_iis_and_httpsys(
     for site in sites_clone {
         if Instant::now() >= deadline {
             snap.truncated = true;
+            push_reg_skip(&mut snap.skipped_scopes, "iis_deadline", &site.name);
             break;
         }
         let raw_phys = expand_known_win_env(&site.physical_path, &sr);
         if raw_phys.is_empty() || is_unc_path(&raw_phys) {
-            if is_unc_path(&raw_phys) && snap.skipped_scopes.len() < 32 {
-                snap.skipped_scopes
-                    .push(format!("unc_site_skipped:{}", site.name));
+            if is_unc_path(&raw_phys) {
+                snap.truncated = true;
+                push_reg_skip(&mut snap.skipped_scopes, "unc_site_skipped", &site.name);
             }
             continue;
         }
-        let web_cfg = format!(r"{}\web.config", raw_phys.trim_end_matches('\\'));
-        if let Ok((f, fp)) = open_verified_disk_file(&web_cfg) {
-            if fp.eq_ignore_ascii_case(&web_cfg)
-                && f.metadata().map(|m| m.len()).unwrap_or(0) <= MAX_WEB_CONFIG_BYTES
-            {
-                let mut buf = Vec::new();
-                if f.take(MAX_WEB_CONFIG_BYTES).read_to_end(&mut buf).is_ok() {
-                    let xml = decode_xml_bytes(&buf);
-                    let (site_mods, web_trunc) = parse_iis_site_web_config_xml(&xml, &site.name);
-                    if web_trunc {
-                        snap.truncated = true;
-                        push_reg_skip(&mut snap.skipped_scopes, "web_config_truncated", &site.name);
-                    }
-                    for m in site_mods {
-                        snap.modules.push(IisModuleEntry {
-                            scope: m.scope,
-                            kind: m.kind,
-                            name: m.name,
-                            path_or_type: m.path_or_type,
-                            site_name: m.site_name,
-                            binary: None,
-                        });
-                    }
-                }
-            }
-        }
-        let bin_dir = PathBuf::from(format!(r"{}\bin", raw_phys.trim_end_matches('\\')));
-        if let Ok(meta) = fs::symlink_metadata(&bin_dir) {
-            if meta.is_dir() && !is_reparse_metadata(&meta) {
-                if let Ok(entries) = fs::read_dir(&bin_dir) {
-                    for entry in entries.flatten() {
-                        if bin_dlls >= MAX_SITE_BIN_DLLS || Instant::now() >= deadline {
-                            snap.truncated = true;
-                            break;
-                        }
-                        let p = entry.path();
-                        let Ok(emeta) = fs::symlink_metadata(&p) else {
-                            continue;
-                        };
-                        if !emeta.is_file() || is_reparse_metadata(&emeta) {
-                            continue;
-                        }
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if !name.to_ascii_lowercase().ends_with(".dll") {
-                            continue;
-                        }
-                        bin_dlls += 1;
-                        snap.modules.push(IisModuleEntry {
-                            scope: "site_bin".into(),
-                            kind: IIS_KIND_BIN_DLL.into(),
-                            name,
-                            path_or_type: p.to_string_lossy().into_owned(),
-                            site_name: site.name.clone(),
-                            binary: None,
-                        });
-                    }
-                }
-            }
-        }
+        let site_dir = PathBuf::from(raw_phys.trim_end_matches('\\'));
+        collect_iis_site_artifacts_with(
+            &site.name,
+            &site_dir,
+            deadline,
+            MAX_POSTURE_SITE_BIN_DLLS,
+            &mut bin_dlls,
+            &mut snap,
+            &open_verified_disk_file,
+            &is_reparse_metadata,
+        );
     }
 
     // Always collect HTTP.sys URL reservations, SSL bindings, and live PID-4 / w3wp listeners.
@@ -880,11 +689,8 @@ pub fn collect_iis_and_httpsys(
         &mut snap.truncated,
         &mut snap.skipped_scopes,
     );
-    let (listeners, l_trunc) = collect_httpsys_and_iis_listeners();
-    snap.listeners = listeners;
-    if l_trunc {
-        snap.truncated = true;
-    }
+    snap.listeners =
+        collect_httpsys_and_iis_listeners(&mut snap.truncated, &mut snap.skipped_scopes);
     let _ = windows_system_drive(); // keep import clean if needed
     Ok(snap)
 }

@@ -232,17 +232,22 @@ mod imp {
         out: &mut Vec<ProcessSocket>,
         cap: usize,
         truncated: &mut bool,
-    ) {
+    ) -> bool {
         let Ok((buf, used)) = fetch_tcp_table_aligned(AF_INET as u32) else {
-            return;
+            *truncated = true;
+            return false;
         };
         if used < size_of::<u32>() || buf.is_empty() {
-            return;
+            return true;
         }
-        let n = (buf[0] as usize)
-            .min(used.saturating_sub(size_of::<u32>()) / size_of::<MIB_TCPROW_OWNER_PID>());
+        let max_rows = used.saturating_sub(size_of::<u32>()) / size_of::<MIB_TCPROW_OWNER_PID>();
+        let reported = buf[0] as usize;
+        if reported > max_rows {
+            *truncated = true;
+        }
+        let n = reported.min(max_rows);
         if n == 0 {
-            return;
+            return true;
         }
         let rows = unsafe {
             std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), n)
@@ -253,7 +258,7 @@ mod imp {
             }
             if out.len() >= cap {
                 *truncated = true;
-                return;
+                return true;
             }
             let (state, state_id, direction_id) = map_tcp_state_ocsf(row.dwState);
             let is_listen = row.dwState == MIB_TCP_STATE_LISTEN as u32;
@@ -278,6 +283,7 @@ mod imp {
                 direction_id,
             });
         }
+        true
     }
 
     #[allow(unsafe_code)]
@@ -286,17 +292,22 @@ mod imp {
         out: &mut Vec<ProcessSocket>,
         cap: usize,
         truncated: &mut bool,
-    ) {
+    ) -> bool {
         let Ok((buf, used)) = fetch_tcp_table_aligned(AF_INET6 as u32) else {
-            return;
+            *truncated = true;
+            return false;
         };
         if used < size_of::<u32>() || buf.is_empty() {
-            return;
+            return true;
         }
-        let n = (buf[0] as usize)
-            .min(used.saturating_sub(size_of::<u32>()) / size_of::<MIB_TCP6ROW_OWNER_PID>());
+        let max_rows = used.saturating_sub(size_of::<u32>()) / size_of::<MIB_TCP6ROW_OWNER_PID>();
+        let reported = buf[0] as usize;
+        if reported > max_rows {
+            *truncated = true;
+        }
+        let n = reported.min(max_rows);
         if n == 0 {
-            return;
+            return true;
         }
         let rows = unsafe {
             std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_TCP6ROW_OWNER_PID>(), n)
@@ -307,7 +318,7 @@ mod imp {
             }
             if out.len() >= cap {
                 *truncated = true;
-                return;
+                return true;
             }
             let (state, state_id, direction_id) = map_tcp_state_ocsf(row.dwState);
             let is_listen = row.dwState == MIB_TCP_STATE_LISTEN as u32;
@@ -332,6 +343,7 @@ mod imp {
                 direction_id,
             });
         }
+        true
     }
 
     #[allow(unsafe_code)]
@@ -340,17 +352,22 @@ mod imp {
         out: &mut Vec<ProcessSocket>,
         cap: usize,
         truncated: &mut bool,
-    ) {
+    ) -> bool {
         let Ok((buf, used)) = fetch_udp_table_aligned(AF_INET as u32) else {
-            return;
+            *truncated = true;
+            return false;
         };
         if used < size_of::<u32>() || buf.is_empty() {
-            return;
+            return true;
         }
-        let n = (buf[0] as usize)
-            .min(used.saturating_sub(size_of::<u32>()) / size_of::<MIB_UDPROW_OWNER_PID>());
+        let max_rows = used.saturating_sub(size_of::<u32>()) / size_of::<MIB_UDPROW_OWNER_PID>();
+        let reported = buf[0] as usize;
+        if reported > max_rows {
+            *truncated = true;
+        }
+        let n = reported.min(max_rows);
         if n == 0 {
-            return;
+            return true;
         }
         let rows = unsafe {
             std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_UDPROW_OWNER_PID>(), n)
@@ -361,7 +378,7 @@ mod imp {
             }
             if out.len() >= cap {
                 *truncated = true;
-                return;
+                return true;
             }
             out.push(ProcessSocket {
                 pid: row.dwOwningPid,
@@ -376,6 +393,7 @@ mod imp {
                 direction_id: 1,
             });
         }
+        true
     }
 
     #[allow(unsafe_code)]
@@ -384,17 +402,22 @@ mod imp {
         out: &mut Vec<ProcessSocket>,
         cap: usize,
         truncated: &mut bool,
-    ) {
+    ) -> bool {
         let Ok((buf, used)) = fetch_udp_table_aligned(AF_INET6 as u32) else {
-            return;
+            *truncated = true;
+            return false;
         };
         if used < size_of::<u32>() || buf.is_empty() {
-            return;
+            return true;
         }
-        let n = (buf[0] as usize)
-            .min(used.saturating_sub(size_of::<u32>()) / size_of::<MIB_UDP6ROW_OWNER_PID>());
+        let max_rows = used.saturating_sub(size_of::<u32>()) / size_of::<MIB_UDP6ROW_OWNER_PID>();
+        let reported = buf[0] as usize;
+        if reported > max_rows {
+            *truncated = true;
+        }
+        let n = reported.min(max_rows);
         if n == 0 {
-            return;
+            return true;
         }
         let rows = unsafe {
             std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_UDP6ROW_OWNER_PID>(), n)
@@ -405,7 +428,7 @@ mod imp {
             }
             if out.len() >= cap {
                 *truncated = true;
-                return;
+                return true;
             }
             out.push(ProcessSocket {
                 pid: row.dwOwningPid,
@@ -420,6 +443,7 @@ mod imp {
                 direction_id: 1,
             });
         }
+        true
     }
 
     pub fn list_sockets_for_pids(
@@ -432,10 +456,22 @@ mod imp {
         }
         let mut out = Vec::new();
         let mut truncated = false;
-        collect_tcp_v4(&pid_set, &mut out, max_sockets, &mut truncated);
-        collect_tcp_v6(&pid_set, &mut out, max_sockets, &mut truncated);
-        collect_udp_v4(&pid_set, &mut out, max_sockets, &mut truncated);
-        collect_udp_v6(&pid_set, &mut out, max_sockets, &mut truncated);
+        let mut ok_tables = 0u8;
+        if collect_tcp_v4(&pid_set, &mut out, max_sockets, &mut truncated) {
+            ok_tables += 1;
+        }
+        if collect_tcp_v6(&pid_set, &mut out, max_sockets, &mut truncated) {
+            ok_tables += 1;
+        }
+        if collect_udp_v4(&pid_set, &mut out, max_sockets, &mut truncated) {
+            ok_tables += 1;
+        }
+        if collect_udp_v6(&pid_set, &mut out, max_sockets, &mut truncated) {
+            ok_tables += 1;
+        }
+        if ok_tables == 0 {
+            return Err("socket_table_unavailable");
+        }
         Ok((out, truncated))
     }
 }

@@ -107,11 +107,12 @@ fn inspect_one_module(
     loaded: &LoadedModule,
     host: &dyn EndpointHost,
     deadline: Instant,
-) -> ModuleReceipt {
+) -> (ModuleReceipt, bool) {
     let clean_path = sanitize_field(&loaded.path, 512);
     let name = basename_of(&clean_path);
     let base_address = format!("0x{:x}", loaded.base_address);
 
+    let mut incomplete = false;
     let (auth, sha256) = match host.open_verified_file(&clean_path) {
         Ok((mut file, final_path)) if final_path.eq_ignore_ascii_case(&clean_path) => {
             let auth = host.verify_authenticode(&clean_path, Some(&file));
@@ -119,25 +120,37 @@ fn inspect_one_module(
                 None
             } else {
                 let _ = file.seek(SeekFrom::Start(0));
-                stream_sha256_bounded(&mut file, MAX_MODULE_HASH_BYTES, deadline).ok()
+                match stream_sha256_bounded(&mut file, MAX_MODULE_HASH_BYTES, deadline) {
+                    Ok(h) => Some(h),
+                    Err(_) => {
+                        incomplete = true;
+                        None
+                    }
+                }
             };
             (auth, sha)
         }
-        _ => (AuthenticodeInfo::default(), None),
+        _ => {
+            incomplete = true;
+            (AuthenticodeInfo::default(), None)
+        }
     };
 
     let state_id = authenticode_state_id(auth.status);
-    ModuleReceipt {
-        path: clean_path,
-        name,
-        base_address,
-        sha256,
-        signature_status: auth.status.to_string(),
-        signature_state_id: state_id,
-        signer_subject: sanitize_field(&auth.signer_subject, 256),
-        issuer: sanitize_field(&auth.issuer, 256),
-        catalog: auth.catalog,
-    }
+    (
+        ModuleReceipt {
+            path: clean_path,
+            name,
+            base_address,
+            sha256,
+            signature_status: auth.status.to_string(),
+            signature_state_id: state_id,
+            signer_subject: sanitize_field(&auth.signer_subject, 256),
+            issuer: sanitize_field(&auth.issuer, 256),
+            catalog: auth.catalog,
+        },
+        incomplete,
+    )
 }
 
 fn canonical_body_len(body: &ArReceiptBody) -> usize {
@@ -151,6 +164,7 @@ fn canonical_body_len(body: &ArReceiptBody) -> usize {
 fn trim_modules_to_chunk_budget(body: &mut ArReceiptBody, has_hmac: bool) {
     let budget = max_chunked_payload_bytes(body, has_hmac, MAX_RECEIPT_PART_BYTES);
     if budget == 0 {
+        body.modules_truncated = Some(true);
         return;
     }
     while canonical_body_len(body) > budget {
@@ -158,16 +172,18 @@ fn trim_modules_to_chunk_budget(body: &mut ArReceiptBody, has_hmac: bool) {
             .modules
             .as_mut()
             .and_then(|list| if list.len() > 1 { list.pop() } else { None });
+        body.modules_truncated = Some(true);
         if popped.is_none() {
             break;
         }
-        body.modules_truncated = Some(true);
     }
 }
 
 fn trim_tree_to_chunk_budget(body: &mut ArReceiptBody, has_hmac: bool) {
     let budget = max_chunked_payload_bytes(body, has_hmac, MAX_RECEIPT_PART_BYTES);
     if budget == 0 {
+        body.processes_truncated = Some(true);
+        body.sockets_truncated = Some(true);
         return;
     }
     while canonical_body_len(body) > budget {
@@ -185,6 +201,7 @@ fn trim_tree_to_chunk_budget(body: &mut ArReceiptBody, has_hmac: bool) {
                 continue;
             }
         }
+        body.processes_truncated = Some(true);
         break;
     }
 }
@@ -238,7 +255,11 @@ pub fn run_inspect_process_modules(
             truncated = true;
             break;
         }
-        scanned.push(inspect_one_module(m, host, deadline));
+        let (receipt, incomplete) = inspect_one_module(m, host, deadline);
+        if incomplete {
+            truncated = true;
+        }
+        scanned.push(receipt);
     }
     if raw_modules.len() > MAX_MODULES_SCANNED {
         truncated = true;

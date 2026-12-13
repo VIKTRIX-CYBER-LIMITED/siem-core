@@ -10,6 +10,7 @@ mod file_walk;
 mod harden;
 mod hunt_os;
 mod network;
+mod posture_fs;
 mod posture_types;
 mod process;
 mod reg_bounds;
@@ -54,6 +55,11 @@ pub use win_hunt::{
 pub use network::{
     list_sockets_for_pids, lookup_tcp_owner, map_tcp_state_ocsf, ntohs_u32, ProcessSocket,
     TcpOwner,
+};
+pub use posture_fs::{
+    collect_iis_site_artifacts_with, read_bounded_file_checked, read_iis_app_host_with,
+    walk_tasks_inventory_with, MAX_POSTURE_APP_HOST_BYTES, MAX_POSTURE_SITE_BIN_DLLS,
+    MAX_POSTURE_TASKS, MAX_POSTURE_TASK_XML_BYTES, MAX_POSTURE_WEB_CONFIG_BYTES,
 };
 pub use posture_types::{
     expand_known_win_env, extract_windows_binary_path, is_iis_file_backed_kind,

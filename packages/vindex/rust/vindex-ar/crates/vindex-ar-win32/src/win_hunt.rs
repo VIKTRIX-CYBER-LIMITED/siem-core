@@ -147,29 +147,44 @@ pub fn discover_hunt_roots(extra_roots: &[String], max_roots: usize) -> HuntDisc
         if is_safe_win_dir(&users_dir) {
             match fs::read_dir(&users_dir) {
                 Ok(entries) => {
-                    let mut profiles: Vec<(PathBuf, i64)> = entries
-                        .flatten()
-                        .filter_map(|e| {
-                            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                            if matches!(
-                                name.as_str(),
-                                "public"
-                                    | "default"
-                                    | "default user"
-                                    | "all users"
-                                    | "defaultapppool"
-                            ) {
-                                return None;
+                    let mut profiles: Vec<(PathBuf, i64)> = Vec::new();
+                    for entry_res in entries {
+                        let Ok(e) = entry_res else {
+                            mark_reason("root_unreadable");
+                            if skipped_scopes.len() < 32 {
+                                skipped_scopes.push(format!("root_unreadable:{}", users_dir.display()));
                             }
-                            let p = e.path();
-                            let meta = fs::symlink_metadata(&p).ok()?;
-                            if meta.is_dir() && !is_reparse_metadata(&meta) {
-                                Some((p, mtime_secs(&meta)))
-                            } else {
-                                None
+                            continue;
+                        };
+                        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                        if matches!(
+                            name.as_str(),
+                            "public"
+                                | "default"
+                                | "default user"
+                                | "all users"
+                                | "defaultapppool"
+                        ) {
+                            continue;
+                        }
+                        let p = e.path();
+                        match fs::symlink_metadata(&p) {
+                            Ok(meta) if is_reparse_metadata(&meta) => {
+                                mark_reason("reparse_skipped");
+                                if skipped_scopes.len() < 32 {
+                                    skipped_scopes.push(format!("reparse_skipped:{}", p.display()));
+                                }
                             }
-                        })
-                        .collect();
+                            Ok(meta) if meta.is_dir() => profiles.push((p, mtime_secs(&meta))),
+                            Ok(_) => {}
+                            Err(_) => {
+                                mark_reason("root_unreadable");
+                                if skipped_scopes.len() < 32 {
+                                    skipped_scopes.push(format!("root_unreadable:{}", p.display()));
+                                }
+                            }
+                        }
+                    }
                     profiles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     if profiles.len() > 8 {
                         mark_reason("user_dir_cap");
@@ -208,15 +223,33 @@ pub fn discover_hunt_roots(extra_roots: &[String], max_roots: usize) -> HuntDisc
 
         match fs::read_dir(drive_path) {
             Ok(entries) => {
-                for e in entries.flatten() {
+                for entry_res in entries {
+                    let Ok(e) = entry_res else {
+                        mark_reason("root_unreadable");
+                        if skipped_scopes.len() < 32 {
+                            skipped_scopes.push(format!("root_unreadable:{}", drive_path.display()));
+                        }
+                        continue;
+                    };
                     let name = e.file_name().to_string_lossy().into_owned();
                     if is_excluded_windows_top_dir(&name) {
                         continue;
                     }
                     let p = e.path();
-                    if let Ok(meta) = fs::symlink_metadata(&p) {
-                        if meta.is_dir() && !is_reparse_metadata(&meta) {
-                            tier3.push((p, mtime_secs(&meta)));
+                    match fs::symlink_metadata(&p) {
+                        Ok(meta) if is_reparse_metadata(&meta) => {
+                            mark_reason("reparse_skipped");
+                            if skipped_scopes.len() < 32 {
+                                skipped_scopes.push(format!("reparse_skipped:{}", p.display()));
+                            }
+                        }
+                        Ok(meta) if meta.is_dir() => tier3.push((p, mtime_secs(&meta))),
+                        Ok(_) => {}
+                        Err(_) => {
+                            mark_reason("root_unreadable");
+                            if skipped_scopes.len() < 32 {
+                                skipped_scopes.push(format!("root_unreadable:{}", p.display()));
+                            }
                         }
                     }
                 }
@@ -251,8 +284,8 @@ pub fn discover_hunt_roots(extra_roots: &[String], max_roots: usize) -> HuntDisc
 pub fn enumerate_hunt_processes(
     max_procs: usize,
 ) -> Result<(Vec<HuntProcessEntry>, bool), &'static str> {
-    let rows = collect_toolhelp_entries()?;
-    let truncated = rows.len() > max_procs;
+    let (rows, toolhelp_trunc) = collect_toolhelp_entries()?;
+    let truncated = toolhelp_trunc || rows.len() > max_procs;
     let mut out = Vec::with_capacity(rows.len().min(max_procs));
     for (pid, ppid, exe_name) in rows.into_iter().take(max_procs) {
         let (image_path, cmd_line) = query_image_and_cmdline_safe(pid, &exe_name);
@@ -556,10 +589,12 @@ fn collect_com_clsid_hijacks(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_startup_folders(
     deadline: Instant,
     max_items: usize,
     out: &mut Vec<HuntPersistenceEntry>,
+    total_bytes: &mut usize,
     scanned: &mut usize,
     truncated: &mut bool,
     deadline_hit: &mut bool,
@@ -570,17 +605,52 @@ fn collect_startup_folders(
         r"{sys_drive}ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
     ))];
     let users_root = PathBuf::from(format!(r"{sys_drive}Users"));
-    if let Ok(users) = fs::read_dir(&users_root) {
-        let all_users: Vec<PathBuf> = users.flatten().map(|e| e.path()).collect();
-        if all_users.len() > 16 {
-            *truncated = true;
-            if skipped_scopes.len() < 32 {
-                skipped_scopes.push(format!("user_dir_cap:{}", users_root.display()));
+    match fs::read_dir(&users_root) {
+        Ok(users) => {
+            let mut all_users = Vec::new();
+            for entry_res in users {
+                match entry_res {
+                    Ok(e) => all_users.push(e.path()),
+                    Err(_) => {
+                        *truncated = true;
+                        if skipped_scopes.len() < 32 {
+                            skipped_scopes.push(format!("persist_unreadable:{}", users_root.display()));
+                        }
+                    }
+                }
+            }
+            if all_users.len() > 16 {
+                *truncated = true;
+                if skipped_scopes.len() < 32 {
+                    skipped_scopes.push(format!("user_dir_cap:{}", users_root.display()));
+                }
+            }
+            for p in all_users.into_iter().take(16) {
+                match fs::symlink_metadata(&p) {
+                    Ok(meta) if is_reparse_metadata(&meta) => {
+                        *truncated = true;
+                        if skipped_scopes.len() < 32 {
+                            skipped_scopes.push(format!("reparse_skipped:{}", p.display()));
+                        }
+                    }
+                    Ok(meta) if meta.is_dir() => {
+                        dirs.push(p.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        *truncated = true;
+                        if skipped_scopes.len() < 32 {
+                            skipped_scopes.push(format!("persist_unreadable:{}", p.display()));
+                        }
+                    }
+                }
             }
         }
-        for p in all_users.into_iter().take(16) {
-            if is_safe_win_dir(&p) {
-                dirs.push(p.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            *truncated = true;
+            if skipped_scopes.len() < 32 {
+                skipped_scopes.push(format!("persist_unreadable:{}", users_root.display()));
             }
         }
     }
@@ -590,12 +660,39 @@ fn collect_startup_folders(
             *truncated = true;
             return;
         }
-        if !is_safe_win_dir(&dir) {
-            continue;
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if is_reparse_metadata(&meta) => {
+                *truncated = true;
+                if skipped_scopes.len() < 32 {
+                    skipped_scopes.push(format!("reparse_skipped:{}", dir.display()));
+                }
+                continue;
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                *truncated = true;
+                if skipped_scopes.len() < 32 {
+                    skipped_scopes.push(format!("persist_unreadable:{}", dir.display()));
+                }
+                continue;
+            }
         }
         match fs::read_dir(&dir) {
             Ok(entries) => {
-                let all_files: Vec<_> = entries.flatten().collect();
+                let mut all_files = Vec::new();
+                for entry_res in entries {
+                    match entry_res {
+                        Ok(e) => all_files.push(e),
+                        Err(_) => {
+                            *truncated = true;
+                            if skipped_scopes.len() < 32 {
+                                skipped_scopes.push(format!("persist_unreadable:{}", dir.display()));
+                            }
+                        }
+                    }
+                }
                 if all_files.len() > 64 {
                     *truncated = true;
                     if skipped_scopes.len() < 32 {
@@ -606,6 +703,9 @@ fn collect_startup_folders(
                     let p = e.path();
                     let Ok(meta) = fs::symlink_metadata(&p) else {
                         *truncated = true;
+                        if skipped_scopes.len() < 32 {
+                            skipped_scopes.push(format!("persist_unreadable:{}", p.display()));
+                        }
                         continue;
                     };
                     if is_reparse_metadata(&meta) {
@@ -623,15 +723,18 @@ fn collect_startup_folders(
                         continue;
                     }
                     *scanned += 1;
-                    if out.len() < max_items {
-                        out.push(HuntPersistenceEntry {
+                    push_win_persist_entry(
+                        out,
+                        total_bytes,
+                        max_items,
+                        HuntPersistenceEntry {
                             subtype: "startup_folder",
                             location: p.to_string_lossy().into_owned(),
                             detail: name,
-                        });
-                    } else {
-                        *truncated = true;
-                    }
+                        },
+                        truncated,
+                        skipped_scopes,
+                    );
                 }
             }
             Err(_) => {
@@ -779,10 +882,20 @@ fn walk_tasks_dir(
         }
     };
     let mut items: Vec<(PathBuf, String, bool)> = Vec::new();
-    for e in entries.flatten() {
+    for entry_res in entries {
+        let Ok(e) = entry_res else {
+            *truncated = true;
+            if skipped_scopes.len() < 32 {
+                skipped_scopes.push(format!("persist_unreadable:{}", dir.display()));
+            }
+            continue;
+        };
         let p = e.path();
         let Ok(meta) = fs::symlink_metadata(&p) else {
             *truncated = true;
+            if skipped_scopes.len() < 32 {
+                skipped_scopes.push(format!("persist_unreadable:{}", p.display()));
+            }
             continue;
         };
         if is_reparse_metadata(&meta) {
@@ -980,6 +1093,7 @@ pub fn collect_hunt_persistence(deadline: Instant, max_items: usize) -> HuntPers
         deadline,
         max_items,
         &mut out,
+        &mut total_bytes,
         &mut scanned,
         &mut truncated,
         &mut deadline_hit,

@@ -132,9 +132,19 @@ fn build_iis_module_receipts(
     (out, truncated)
 }
 
+fn mark_iis_budget_trimmed(body: &mut ArReceiptBody) {
+    body.posture_truncated = Some(true);
+    body.status = "partial".to_string();
+    let scopes = body.skipped_scopes.get_or_insert_with(Vec::new);
+    if scopes.len() < 32 && !scopes.iter().any(|s| s == "budget_trimmed") {
+        scopes.push("budget_trimmed".to_string());
+    }
+}
+
 fn trim_iis_to_budget(body: &mut ArReceiptBody, has_hmac: bool) {
     let budget = max_chunked_payload_bytes(body, has_hmac, MAX_RECEIPT_PART_BYTES);
     if budget == 0 {
+        mark_iis_budget_trimmed(body);
         return;
     }
     while canonical_body_len(body) > budget {
@@ -186,10 +196,10 @@ fn trim_iis_to_budget(body: &mut ArReceiptBody, has_hmac: bool) {
             }
         }
         if !popped {
+            mark_iis_budget_trimmed(body);
             break;
         }
-        body.posture_truncated = Some(true);
-        body.status = "partial".to_string();
+        mark_iis_budget_trimmed(body);
     }
 }
 
@@ -223,6 +233,7 @@ pub fn run_inspect_iis_and_httpsys(
     let (iis_modules, mods_trunc) =
         build_iis_module_receipts(snap.modules, target.include_signed_modules, &mut enricher);
 
+    let pools_trunc = snap.app_pools.len() > 64;
     let app_pools: Vec<IisAppPoolReceipt> = snap
         .app_pools
         .into_iter()
@@ -235,20 +246,28 @@ pub fn run_inspect_iis_and_httpsys(
         })
         .collect();
 
+    let max_sites = usize::from(target.max_sites);
+    let sites_trunc = snap.sites.len() > max_sites;
+    let mut bindings_trunc = false;
     let sites: Vec<IisSiteReceipt> = snap
         .sites
         .into_iter()
-        .take(usize::from(target.max_sites))
-        .map(|s| IisSiteReceipt {
-            name: sanitize_field(&s.name, 128),
-            id: sanitize_field(&s.id, 32),
-            physical_path: sanitize_field(&s.physical_path, 384),
-            bindings: s
-                .bindings
-                .into_iter()
-                .take(16)
-                .map(|b| sanitize_field(&b, 192))
-                .collect(),
+        .take(max_sites)
+        .map(|s| {
+            if s.bindings.len() > 16 {
+                bindings_trunc = true;
+            }
+            IisSiteReceipt {
+                name: sanitize_field(&s.name, 128),
+                id: sanitize_field(&s.id, 32),
+                physical_path: sanitize_field(&s.physical_path, 384),
+                bindings: s
+                    .bindings
+                    .into_iter()
+                    .take(16)
+                    .map(|b| sanitize_field(&b, 192))
+                    .collect(),
+            }
         })
         .collect();
 
@@ -264,6 +283,7 @@ pub fn run_inspect_iis_and_httpsys(
     let acl_trunc = url_acls.len() > MAX_IIS_URL_ACLS_RETURNED;
     url_acls.truncate(MAX_IIS_URL_ACLS_RETURNED);
 
+    let ssl_trunc = snap.ssl_bindings.len() > 64;
     let mut ssl_bindings: Vec<HttpSysSslBindingReceipt> = snap
         .ssl_bindings
         .into_iter()
@@ -294,13 +314,35 @@ pub fn run_inspect_iis_and_httpsys(
     let list_trunc = listeners.len() > MAX_IIS_LISTENERS_RETURNED;
     listeners.truncate(MAX_IIS_LISTENERS_RETURNED);
 
-    let skipped_scopes: Vec<String> = snap
+    let mut skipped_scopes: Vec<String> = snap
         .skipped_scopes
         .into_iter()
         .take(32)
         .map(|s| sanitize_field(&s, 96))
         .collect();
-    let truncated = snap.truncated || enricher.truncated || mods_trunc || acl_trunc || list_trunc;
+    for (flag, marker) in [
+        (mods_trunc, "iis_modules_cap"),
+        (pools_trunc, "iis_pools_cap"),
+        (sites_trunc, "iis_sites_cap"),
+        (bindings_trunc, "iis_bindings_cap"),
+        (acl_trunc, "httpsys_url_acl_cap"),
+        (ssl_trunc, "httpsys_ssl_cap"),
+        (list_trunc, "listeners_cap"),
+        (enricher.truncated, "enricher_cap"),
+    ] {
+        if flag && skipped_scopes.len() < 32 && !skipped_scopes.iter().any(|s| s == marker) {
+            skipped_scopes.push(marker.to_string());
+        }
+    }
+    let truncated = snap.truncated
+        || enricher.truncated
+        || mods_trunc
+        || pools_trunc
+        || sites_trunc
+        || bindings_trunc
+        || acl_trunc
+        || ssl_trunc
+        || list_trunc;
     let partial = truncated || !skipped_scopes.is_empty() || snap.config_error.is_some();
 
     let mut body = verified_body(
@@ -628,5 +670,67 @@ mod iis_tests {
         // Non-file-backed managed module/handler keep canonical kinds with no binary.
         assert_eq!(mods.iter().find(|x| x["name"] == "EvilManaged").unwrap()["kind"], IIS_KIND_MANAGED_MODULE);
         assert_eq!(mods.iter().find(|x| x["name"] == "ManagedAshx").unwrap()["kind"], IIS_KIND_MANAGED_HANDLER);
+    }
+
+    #[test]
+    fn ar2_5_iis_receipt_surfaces_pool_site_binding_and_ssl_caps_as_partial() {
+        let snap = IisHttpSysSnapshot {
+            iis_installed: true,
+            app_pools: (0..65)
+                .map(|i| IisAppPoolEntry {
+                    name: format!("Pool{i}"),
+                    runtime_version: "v4.0".into(),
+                    identity_type: "ApplicationPoolIdentity".into(),
+                    user_name: String::new(),
+                })
+                .collect(),
+            sites: (0..3)
+                .map(|i| IisSiteEntry {
+                    name: format!("Site{i}"),
+                    id: format!("{}", i + 1),
+                    physical_path: format!(r"C:\inetpub\site{i}"),
+                    bindings: (0..17).map(|p| format!("http:*:{}:", 8000 + p)).collect(),
+                })
+                .collect(),
+            ssl_bindings: (0..65)
+                .map(|i| HttpSysSslBindingEntry {
+                    binding: format!("0.0.0.0:{}", 9000 + i),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let host = FakeIisHost(snap);
+        let target = InspectIisTarget {
+            include_signed_modules: false,
+            max_sites: 2,
+        };
+        let verified = VerifiedIntent {
+            action: CompiledAction::InspectIisAndHttpSys(target),
+            target: "include_signed_modules=0,max_sites=2".into(),
+            tenant_uuid: "00000000-0000-4000-8000-000000000001".into(),
+            wazuh_instance_id: "wazuh-dev".into(),
+            enrollment_ref: format!("sha256:{}", "a".repeat(64)),
+            agent_id: "007".into(),
+            execution_id: "22222222-2222-4222-8222-222222222222".into(),
+            nonce: "1".repeat(32),
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+            key_id: "ed25519:0123456789abcdef".into(),
+            intent_sha256: "c".repeat(64),
+        };
+        let out = run_inspect_iis_and_httpsys(&verified, "alert-cap", target, &host, None);
+        assert!(out.ok);
+        let parsed: Value = serde_json::from_str(&out.receipt_lines[0]).unwrap();
+        assert_eq!(parsed["status"], "partial");
+        assert_eq!(parsed["posture_truncated"], true);
+        let skips: Vec<&str> = parsed["skipped_scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for expected in ["iis_pools_cap", "iis_sites_cap", "iis_bindings_cap", "httpsys_ssl_cap"] {
+            assert!(skips.contains(&expected), "missing {expected} in {skips:?}");
+        }
     }
 }

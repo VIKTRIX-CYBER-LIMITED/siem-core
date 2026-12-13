@@ -135,11 +135,26 @@ pub fn resolve_process_tree(
         });
         cur = parent;
     }
+    let mut ancestry_truncated = false;
+    if ancestors_rev.len() == MAX_ANCESTRY_HOPS {
+        let ppid = cur.ppid;
+        if ppid != 0 && ppid != cur.pid && !visited.contains(&ppid) {
+            if let Some(&parent) = by_pid.get(&ppid) {
+                let reuse_ok = match (parent.create_time_100ns, cur.create_time_100ns) {
+                    (Some(p_ct), Some(c_ct)) => p_ct <= c_ct,
+                    _ => true,
+                };
+                if reuse_ok {
+                    ancestry_truncated = true;
+                }
+            }
+        }
+    }
     ancestors_rev.reverse();
 
     let cap = max_procs.max(1);
     let mut out: Vec<ProcessTreeNode> = Vec::with_capacity(cap);
-    let mut truncated = false;
+    let mut truncated = ancestry_truncated;
 
     // Always include target first in budget accounting, then ancestors (nearest first if tight).
     if ancestors_rev.len() + 1 > cap {
@@ -523,8 +538,10 @@ mod imp {
         })
     }
 
+    pub(crate) type ToolhelpEntry = (u32, u32, String);
+
     #[allow(unsafe_code)]
-    pub(crate) fn collect_toolhelp_entries() -> Result<Vec<(u32, u32, String)>, &'static str> {
+    pub(crate) fn collect_toolhelp_entries() -> Result<(Vec<ToolhelpEntry>, bool), &'static str> {
         unsafe {
             let snap_raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap_raw.is_null() || snap_raw == INVALID_HANDLE_VALUE {
@@ -537,6 +554,7 @@ mod imp {
                 return Err("process_snapshot_failed");
             }
             let mut rows = Vec::new();
+            let mut truncated = false;
             loop {
                 rows.push((
                     pe.th32ProcessID,
@@ -544,13 +562,16 @@ mod imp {
                     utf16_nul_to_string(&pe.szExeFile),
                 ));
                 if rows.len() >= MAX_SNAPSHOT_PROCS {
+                    if Process32NextW(snap.0, &mut pe) != 0 {
+                        truncated = true;
+                    }
                     break;
                 }
                 if Process32NextW(snap.0, &mut pe) == 0 {
                     break;
                 }
             }
-            Ok(rows)
+            Ok((rows, truncated))
         }
     }
 
@@ -608,7 +629,7 @@ mod imp {
         max_depth: u8,
         max_procs: usize,
     ) -> Result<ProcessTreeSnapshot, &'static str> {
-        let raw_rows = collect_toolhelp_entries()?;
+        let (raw_rows, mut snap_truncated) = collect_toolhelp_entries()?;
         let mut by_pid: BTreeMap<u32, (u32, String)> = BTreeMap::new();
         let mut kids_map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for (pid, ppid, exe) in raw_rows {
@@ -640,12 +661,16 @@ mod imp {
         let mut queue: VecDeque<(u32, u8)> = VecDeque::new();
         queue.push_back((target_pid, 0));
         while let Some((p, d)) = queue.pop_front() {
-            if d >= max_depth || candidates.len() >= MAX_ENRICH_CANDIDATES {
-                break;
+            if d >= max_depth {
+                continue;
             }
             if let Some(kids) = kids_map.get(&p) {
                 for &k in kids {
+                    if candidates.contains(&k) {
+                        continue;
+                    }
                     if candidates.len() >= MAX_ENRICH_CANDIDATES {
+                        snap_truncated = true;
                         break;
                     }
                     if candidates.insert(k) {
@@ -663,7 +688,9 @@ mod imp {
             })
             .collect();
 
-        resolve_process_tree(&enriched, target_pid, max_depth, max_procs)
+        let mut tree = resolve_process_tree(&enriched, target_pid, max_depth, max_procs)?;
+        tree.truncated |= snap_truncated;
+        Ok(tree)
     }
 }
 
