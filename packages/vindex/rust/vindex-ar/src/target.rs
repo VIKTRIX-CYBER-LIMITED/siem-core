@@ -1,0 +1,191 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+pub const MAX_HASH_TARGET_LEN: usize = 512;
+pub const MAX_IP_TARGET_LEN: usize = 39;
+
+/// Exact 12 registered Windows image roots mirroring `core/provenance_claims.py`,
+/// `core/catalogues/safety_s0.toml` (`ar_hash_identity_roots`, `security_tool_services`),
+/// and `core/ar_signing.py`.
+pub const REGISTERED_HASH_IMAGE_ROOTS: &[&str] = &[
+    r"c:\program files (x86)\",
+    r"c:\program files (x86)\ossec-agent\",
+    r"c:\program files\",
+    r"c:\program files\osquery\",
+    r"c:\program files\windows defender\",
+    r"c:\programdata\microsoft\windows defender\",
+    r"c:\programdata\microsoft\windows defender\definition updates\",
+    r"c:\programdata\microsoft\windows defender\platform\",
+    r"c:\windows\",
+    r"c:\windows\system32\",
+    r"c:\windows\syswow64\",
+    r"c:\windows\winsxs\",
+];
+
+const HASH_ALLOWED_USER_TOKENS: &[&str] = &[
+    r"\users\",
+    r"\appdata\",
+    r"\temp\",
+    r"\tmp\",
+    r"\downloads\",
+];
+
+const HASH_DENIED_SENSITIVE_PREFIXES: &[&str] = &[
+    r"\windows\system32\config\",
+    r"\windows\syswow64\config\",
+    r"\windows\ntds\",
+    r"\windows\repair\",
+    r"\windows\panther\",
+];
+
+const RESERVED_DOS_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+pub fn validate_hash_file_target(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() {
+        return Err("missing_path");
+    }
+    if raw.len() > MAX_HASH_TARGET_LEN {
+        return Err("target_oversized");
+    }
+    if raw != raw.trim() {
+        return Err("non_canonical_target");
+    }
+    if raw.bytes().any(|b| !(0x20..=0x7E).contains(&b)) {
+        return Err("invalid_target_chars");
+    }
+    if raw.contains('/') {
+        return Err("non_canonical_target");
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err("unc_or_relative_path_denied");
+    }
+    if raw.bytes().any(|b| matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*')) {
+        return Err("invalid_target_chars");
+    }
+    if raw[2..].contains(':') {
+        return Err("ads_colon_denied");
+    }
+    if raw.ends_with('\\') {
+        return Err("not_a_file");
+    }
+
+    let tail = &raw[3..];
+    for seg in tail.split('\\') {
+        if seg.is_empty() {
+            return Err("non_canonical_target");
+        }
+        if seg == "." || seg == ".." {
+            return Err("path_traversal_denied");
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err("non_canonical_target");
+        }
+        let stem = seg.split('.').next().unwrap_or("").to_ascii_lowercase();
+        if RESERVED_DOS_NAMES.contains(&stem.as_str()) {
+            return Err("reserved_device_denied");
+        }
+    }
+
+    let lowered = raw.to_ascii_lowercase();
+    let without_drive = &lowered[2..];
+    for prefix in HASH_DENIED_SENSITIVE_PREFIXES {
+        let dir = prefix.trim_end_matches('\\');
+        if without_drive.starts_with(prefix) || without_drive == dir {
+            return Err("sensitive_path_denied");
+        }
+    }
+
+    if REGISTERED_HASH_IMAGE_ROOTS
+        .iter()
+        .any(|root| lowered.starts_with(root) && lowered.len() > root.len())
+    {
+        return Ok(());
+    }
+    if without_drive.starts_with(r"\windows\system32\")
+        || without_drive.starts_with(r"\windows\syswow64\")
+        || without_drive == r"\windows\system32"
+        || without_drive == r"\windows\syswow64"
+    {
+        return Err("path_denied");
+    }
+    if HASH_ALLOWED_USER_TOKENS.iter().any(|tok| lowered.contains(tok)) {
+        return Ok(());
+    }
+    Err("path_denied")
+}
+
+fn is_strict_canonical_ipv4(raw: &str) -> Option<Ipv4Addr> {
+    let mut parts = raw.split('.');
+    let mut octets = [0u8; 4];
+    for slot in &mut octets {
+        let seg = parts.next()?;
+        if seg.is_empty() || seg.len() > 3 || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if seg.len() > 1 && seg.starts_with('0') {
+            return None;
+        }
+        *slot = seg.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let addr = Ipv4Addr::from(octets);
+    if addr.to_string() != raw {
+        return None;
+    }
+    Some(addr)
+}
+
+fn is_reserved_v4(addr: Ipv4Addr) -> bool {
+    let o = addr.octets();
+    o[0] == 0
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] & 0xF0) == 224
+        || addr == Ipv4Addr::BROADCAST
+}
+
+fn is_reserved_v6(addr: Ipv6Addr) -> bool {
+    let s = addr.segments();
+    addr.is_unspecified()
+        || addr.is_loopback()
+        || (s[0] & 0xFFC0) == 0xFE80
+        || (s[0] & 0xFF00) == 0xFF00
+}
+
+pub fn validate_investigate_ip_target(raw: &str) -> Result<IpAddr, &'static str> {
+    if raw.is_empty() {
+        return Err("missing_dest_ip");
+    }
+    if raw.len() > MAX_IP_TARGET_LEN {
+        return Err("target_oversized");
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b':')
+    {
+        return Err("malformed_ip");
+    }
+    if !raw.contains(':') {
+        let addr = is_strict_canonical_ipv4(raw).ok_or("malformed_ip")?;
+        if is_reserved_v4(addr) {
+            return Err("reserved_ip_denied");
+        }
+        return Ok(IpAddr::V4(addr));
+    }
+    let addr = raw.parse::<Ipv6Addr>().map_err(|_| "malformed_ip")?;
+    if addr.to_ipv4_mapped().is_some() {
+        return Err("non_canonical_target");
+    }
+    if addr.to_string() != raw {
+        return Err("non_canonical_target");
+    }
+    if is_reserved_v6(addr) {
+        return Err("reserved_ip_denied");
+    }
+    Ok(IpAddr::V6(addr))
+}

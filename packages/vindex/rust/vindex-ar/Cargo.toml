@@ -1,0 +1,44 @@
+[workspace]
+members = [".", "crates/vindex-ar-win32"]
+resolver = "2"
+
+[package]
+name = "vindex-ar"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Vindex one-shot Ed25519-verified static active-response binary (lab v0: hash_file, investigate_ip)"
+publish = false
+
+[lib]
+name = "vindex_ar"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vindex-ar"
+path = "src/main.rs"
+
+[features]
+default = []
+# Lab/contract-test CLI overrides (--keys-file, --client-keys, --nonce-store, --now-unix, --receipt-out).
+# MUST NOT be enabled for production MSI builds.
+lab-cli = []
+
+[dependencies]
+base64 = "0.23"
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
+hkdf = "0.13"
+hmac = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+subtle = "2.6"
+vindex-ar-win32 = { path = "crates/vindex-ar-win32" }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
