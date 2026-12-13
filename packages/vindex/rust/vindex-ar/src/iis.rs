@@ -556,7 +556,8 @@ mod iis_tests {
         </handlers></system.webServer></configuration>"#;
 
         let parsed = parse_iis_application_host_xml(app_host, 16);
-        let site_mods = parse_iis_site_web_config_xml(web_cfg, "Default Web Site");
+        let (site_mods, web_trunc) = parse_iis_site_web_config_xml(web_cfg, "Default Web Site");
+        assert!(!parsed.truncated && !web_trunc);
         let mut modules: Vec<IisModuleEntry> = parsed
             .modules
             .into_iter()

@@ -201,17 +201,23 @@ fn walk_tasks_inventory(
         }
         let xml = decode_xml_bytes(&bytes);
         if let Some(parsed) = parse_scheduled_task_xml(&xml) {
-            out.push(ScheduledTaskEntry {
-                task_path: child_rel,
-                command: parsed.command,
-                arguments: parsed.arguments,
-                working_dir: parsed.working_dir,
-                user_id: parsed.user_id,
-                run_level: parsed.run_level,
-                com_clsid: parsed.com_clsid,
-                enabled: parsed.enabled,
-                binary: None,
-            });
+            if parsed.truncated {
+                *truncated = true;
+                push_reg_skip(skipped_scopes, "task_xml_truncated", &child_rel);
+            }
+            if !parsed.command.is_empty() || !parsed.com_clsid.is_empty() {
+                out.push(ScheduledTaskEntry {
+                    task_path: child_rel,
+                    command: parsed.command,
+                    arguments: parsed.arguments,
+                    working_dir: parsed.working_dir,
+                    user_id: parsed.user_id,
+                    run_level: parsed.run_level,
+                    com_clsid: parsed.com_clsid,
+                    enabled: parsed.enabled,
+                    binary: None,
+                });
+            }
         }
     }
 }
@@ -814,7 +820,12 @@ pub fn collect_iis_and_httpsys(
                 let mut buf = Vec::new();
                 if f.take(MAX_WEB_CONFIG_BYTES).read_to_end(&mut buf).is_ok() {
                     let xml = decode_xml_bytes(&buf);
-                    for m in parse_iis_site_web_config_xml(&xml, &site.name) {
+                    let (site_mods, web_trunc) = parse_iis_site_web_config_xml(&xml, &site.name);
+                    if web_trunc {
+                        snap.truncated = true;
+                        push_reg_skip(&mut snap.skipped_scopes, "web_config_truncated", &site.name);
+                    }
+                    for m in site_mods {
                         snap.modules.push(IisModuleEntry {
                             scope: m.scope,
                             kind: m.kind,

@@ -37,6 +37,7 @@ pub struct ParsedTaskXml {
     pub com_clsid: String,
     pub com_data: String,
     pub enabled: bool,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,15 +113,20 @@ fn strip_ns_prefix(tag: &str) -> &str {
     tag.rsplit(':').next().unwrap_or(tag)
 }
 
-fn parse_tag_attrs(raw_attrs: &str) -> Vec<(String, String)> {
+fn parse_tag_attrs(raw_attrs: &str) -> (Vec<(String, String)>, bool) {
     let mut attrs = Vec::new();
+    let mut truncated = false;
     let bytes = raw_attrs.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() && attrs.len() < 32 {
+    while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] == b'/' {
+            break;
+        }
+        if attrs.len() >= 32 {
+            truncated = true;
             break;
         }
         let name_start = i;
@@ -139,6 +145,7 @@ fn parse_tag_attrs(raw_attrs: &str) -> Vec<(String, String)> {
             i += 1;
         }
         if i >= bytes.len() {
+            truncated = true;
             break;
         }
         let quote = bytes[i];
@@ -153,6 +160,9 @@ fn parse_tag_attrs(raw_attrs: &str) -> Vec<(String, String)> {
         while i < bytes.len() && bytes[i] != quote {
             i += 1;
         }
+        if i >= bytes.len() {
+            truncated = true;
+        }
         let val = decode_xml_entities(&raw_attrs[val_start..i]);
         if i < bytes.len() {
             i += 1;
@@ -161,7 +171,7 @@ fn parse_tag_attrs(raw_attrs: &str) -> Vec<(String, String)> {
             attrs.push((name.to_ascii_lowercase(), val));
         }
     }
-    attrs
+    (attrs, truncated)
 }
 
 fn attr_val<'a>(attrs: &'a [(String, String)], key: &str) -> &'a str {
@@ -184,10 +194,17 @@ enum XmlToken<'a> {
     Text(&'a str),
 }
 
-fn tokenize_xml(xml: &str) -> Vec<XmlToken<'_>> {
+fn tokenize_xml(xml: &str) -> (Vec<XmlToken<'_>>, bool) {
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut cursor = xml;
-    while !cursor.is_empty() && out.len() < MAX_XML_EVENTS {
+    while !cursor.is_empty() {
+        if out.len() >= MAX_XML_EVENTS {
+            if !cursor.trim().is_empty() {
+                truncated = true;
+            }
+            break;
+        }
         let Some(lt) = cursor.find('<') else {
             let txt = cursor.trim();
             if !txt.is_empty() {
@@ -204,6 +221,7 @@ fn tokenize_xml(xml: &str) -> Vec<XmlToken<'_>> {
         let rest = &cursor[lt..];
         if let Some(after) = rest.strip_prefix("<!--") {
             let Some(end) = after.find("-->") else {
+                truncated = true;
                 break;
             };
             cursor = &after[end + 3..];
@@ -211,6 +229,7 @@ fn tokenize_xml(xml: &str) -> Vec<XmlToken<'_>> {
         }
         if let Some(after) = rest.strip_prefix("<![CDATA[") {
             let Some(end) = after.find("]]>") else {
+                truncated = true;
                 break;
             };
             let cdata = &after[..end];
@@ -222,6 +241,7 @@ fn tokenize_xml(xml: &str) -> Vec<XmlToken<'_>> {
         }
         if let Some(after) = rest.strip_prefix("<?") {
             let Some(end) = after.find("?>") else {
+                truncated = true;
                 break;
             };
             cursor = &after[end + 2..];
@@ -229,6 +249,7 @@ fn tokenize_xml(xml: &str) -> Vec<XmlToken<'_>> {
         }
         if let Some(after) = rest.strip_prefix("<!") {
             let Some(end) = after.find('>') else {
+                truncated = true;
                 break;
             };
             cursor = &after[end + 1..];
@@ -251,6 +272,7 @@ fn tokenize_xml(xml: &str) -> Vec<XmlToken<'_>> {
             }
         }
         let Some(gt) = gt_pos else {
+            truncated = true;
             break;
         };
         let inside = rest[1..gt].trim();
@@ -274,7 +296,11 @@ fn tokenize_xml(xml: &str) -> Vec<XmlToken<'_>> {
             .unwrap_or(body.len());
         let name = strip_ns_prefix(&body[..split_at]).to_ascii_lowercase();
         let attrs = if split_at < body.len() {
-            parse_tag_attrs(&body[split_at..])
+            let (parsed_attrs, attr_trunc) = parse_tag_attrs(&body[split_at..]);
+            if attr_trunc {
+                truncated = true;
+            }
+            parsed_attrs
         } else {
             Vec::new()
         };
@@ -284,23 +310,29 @@ fn tokenize_xml(xml: &str) -> Vec<XmlToken<'_>> {
             self_closing,
         });
     }
-    out
+    (out, truncated)
 }
 
 /// Strictly parse Windows Scheduled Task XML into structured action + principal fields.
 pub fn parse_scheduled_task_xml(xml: &str) -> Option<ParsedTaskXml> {
+    let (tokens, tok_trunc) = tokenize_xml(xml);
     let mut out = ParsedTaskXml {
         enabled: true,
+        truncated: tok_trunc,
         ..Default::default()
     };
     let mut stack: Vec<String> = Vec::new();
-    for tok in tokenize_xml(xml) {
+    for tok in tokens {
         match tok {
             XmlToken::Start {
                 name, self_closing, ..
             } => {
-                if !self_closing && stack.len() < MAX_XML_DEPTH {
-                    stack.push(name);
+                if !self_closing {
+                    if stack.len() < MAX_XML_DEPTH {
+                        stack.push(name);
+                    } else {
+                        out.truncated = true;
+                    }
                 }
             }
             XmlToken::End { name } => {
@@ -337,7 +369,7 @@ pub fn parse_scheduled_task_xml(xml: &str) -> Option<ParsedTaskXml> {
             }
         }
     }
-    if out.command.is_empty() && out.com_clsid.is_empty() {
+    if out.command.is_empty() && out.com_clsid.is_empty() && !out.truncated {
         None
     } else {
         Some(out)
@@ -439,12 +471,16 @@ pub fn parse_iis_application_host_xml(xml: &str, max_sites: usize) -> ParsedIisC
     const MAX_POOLS: usize = 64;
     let site_cap = max_sites.clamp(1, 32);
 
-    let mut cfg = ParsedIisConfig::default();
+    let (tokens, tok_trunc) = tokenize_xml(xml);
+    let mut cfg = ParsedIisConfig {
+        truncated: tok_trunc,
+        ..Default::default()
+    };
     let mut stack: Vec<String> = Vec::new();
     let mut cur_pool: Option<IisAppPoolEntry> = None;
     let mut cur_site: Option<IisSiteEntry> = None;
 
-    for tok in tokenize_xml(xml) {
+    for tok in tokens {
         match tok {
             XmlToken::Start {
                 name,
@@ -505,8 +541,12 @@ pub fn parse_iis_application_host_xml(xml: &str, max_sites: usize) -> ParsedIisC
                         if let Some(site) = cur_site.as_mut() {
                             let proto = attr_val(&attrs, "protocol").trim();
                             let info = attr_val(&attrs, "bindinginformation").trim();
-                            if !info.is_empty() && site.bindings.len() < 16 {
-                                site.bindings.push(format!("{proto}:{info}"));
+                            if !info.is_empty() {
+                                if site.bindings.len() < 16 {
+                                    site.bindings.push(format!("{proto}:{info}"));
+                                } else {
+                                    cfg.truncated = true;
+                                }
                             }
                         }
                     } else if name == "virtualdirectory" {
@@ -521,8 +561,12 @@ pub fn parse_iis_application_host_xml(xml: &str, max_sites: usize) -> ParsedIisC
                         }
                     }
                 }
-                if !self_closing && stack.len() < MAX_XML_DEPTH {
-                    stack.push(name);
+                if !self_closing {
+                    if stack.len() < MAX_XML_DEPTH {
+                        stack.push(name);
+                    } else {
+                        cfg.truncated = true;
+                    }
                 }
             }
             XmlToken::End { name } => {
@@ -550,15 +594,20 @@ pub fn parse_iis_application_host_xml(xml: &str, max_sites: usize) -> ParsedIisC
             XmlToken::Text(_) => {}
         }
     }
+    if cur_pool.is_some() || cur_site.is_some() {
+        cfg.truncated = true;
+    }
     cfg
 }
 
 /// Strictly parse a site's `web.config` for `<modules>` and `<handlers>` ONLY.
 /// Explicitly ignores `<connectionStrings>`, `<appSettings>`, `<machineKey>`, etc.
-pub fn parse_iis_site_web_config_xml(xml: &str, site_name: &str) -> Vec<ParsedIisModule> {
+/// Returns `(modules, truncated)` so any cap/depth/event limit is never silent.
+pub fn parse_iis_site_web_config_xml(xml: &str, site_name: &str) -> (Vec<ParsedIisModule>, bool) {
+    let (tokens, mut truncated) = tokenize_xml(xml);
     let mut out = Vec::new();
     let mut stack: Vec<String> = Vec::new();
-    for tok in tokenize_xml(xml) {
+    for tok in tokens {
         match tok {
             XmlToken::Start {
                 name,
@@ -575,11 +624,17 @@ pub fn parse_iis_site_web_config_xml(xml: &str, site_name: &str) -> Vec<ParsedIi
                     {
                         if out.len() < 64 {
                             out.push(m);
+                        } else {
+                            truncated = true;
                         }
                     }
                 }
-                if !self_closing && stack.len() < MAX_XML_DEPTH {
-                    stack.push(name);
+                if !self_closing {
+                    if stack.len() < MAX_XML_DEPTH {
+                        stack.push(name);
+                    } else {
+                        truncated = true;
+                    }
                 }
             }
             XmlToken::End { name } => {
@@ -590,7 +645,7 @@ pub fn parse_iis_site_web_config_xml(xml: &str, site_name: &str) -> Vec<ParsedIi
             XmlToken::Text(_) => {}
         }
     }
-    out
+    (out, truncated)
 }
 
 #[cfg(test)]
@@ -670,15 +725,76 @@ mod xml_allowlist_tests {
     <handlers><add name="ShellHandler" path="*.ashx" verb="*" type="Site.ShellHandler" /></handlers>
   </system.webServer>
 </configuration>"#;
-        let site_mods = parse_iis_site_web_config_xml(web_cfg, "Default Web Site");
+        let (site_mods, web_trunc) = parse_iis_site_web_config_xml(web_cfg, "Default Web Site");
         let sdump = format!("{site_mods:?}");
         assert!(!sdump.contains("SECRET"), "web.config secret leaked: {sdump}");
+        assert!(!web_trunc);
         assert_eq!(site_mods.len(), 2);
         assert_eq!(site_mods[0].name, "SiteBackdoor");
         assert_eq!(site_mods[1].kind, "managed_handler");
 
-        // Malformed / truncated XML never panics.
-        let _ = parse_iis_application_host_xml("<configuration><globalModules><add name=\"broken", 4);
+        // Malformed / truncated XML never panics and marks truncated=true.
+        let malformed =
+            parse_iis_application_host_xml("<configuration><globalModules><add name=\"broken", 4);
+        assert!(malformed.truncated);
+    }
+
+    #[test]
+    fn n5_xml_allowlist_caps_set_truncated_never_silent() {
+        // 1. Attribute cap (>32 attrs on a tag) sets truncated=true.
+        let mut many_attrs = String::from("<configuration><system.webServer><globalModules><add ");
+        for i in 0..33 {
+            many_attrs.push_str(&format!("a{i}=\"v{i}\" "));
+        }
+        many_attrs.push_str("name=\"LateAttr\" image=\"C:\\evil.dll\" /></globalModules></system.webServer></configuration>");
+        let parsed_attr = parse_iis_application_host_xml(&many_attrs, 4);
+        assert!(parsed_attr.truncated, "attr cap (>32) must set truncated");
+
+        // 2. Site bindings cap (>16 bindings) sets truncated=true.
+        let mut many_bindings = String::from(
+            "<configuration><system.applicationHost><sites><site name=\"S\" id=\"1\"><bindings>",
+        );
+        for i in 0..17 {
+            many_bindings.push_str(&format!(
+                "<binding protocol=\"http\" bindingInformation=\"*:{}:s{i}\" />",
+                8000 + i
+            ));
+        }
+        many_bindings.push_str("</bindings></site></sites></system.applicationHost></configuration>");
+        let parsed_bind = parse_iis_application_host_xml(&many_bindings, 4);
+        assert_eq!(parsed_bind.sites[0].bindings.len(), 16);
+        assert!(parsed_bind.truncated, "site bindings cap (>16) must set truncated");
+
+        // 3. web.config module cap (>64 modules) sets truncated=true.
+        let mut many_web = String::from("<configuration><system.webServer><modules>");
+        for i in 0..65 {
+            many_web.push_str(&format!("<add name=\"M{i}\" type=\"Ns.M{i}\" />"));
+        }
+        many_web.push_str("</modules></system.webServer></configuration>");
+        let (mods, web_trunc) = parse_iis_site_web_config_xml(&many_web, "Default");
+        assert_eq!(mods.len(), 64);
+        assert!(web_trunc, "web.config >64 modules must set truncated");
+
+        // 4. MAX_XML_EVENTS (>32_768 tokens) sets truncated=true.
+        let mut huge = String::from("<configuration>");
+        for _ in 0..(MAX_XML_EVENTS + 5) {
+            huge.push_str("<x/>");
+        }
+        huge.push_str("</configuration>");
+        let parsed_huge = parse_iis_application_host_xml(&huge, 4);
+        assert!(parsed_huge.truncated, "MAX_XML_EVENTS overflow must set truncated");
+
+        // 5. MAX_XML_DEPTH (>32 nested tags) sets truncated=true on task XML too.
+        let mut deep = String::new();
+        for i in 0..35 {
+            deep.push_str(&format!("<n{i}>"));
+        }
+        deep.push_str("<Exec><Command>C:\\deep.exe</Command></Exec>");
+        for i in (0..35).rev() {
+            deep.push_str(&format!("</n{i}>"));
+        }
+        let parsed_deep = parse_scheduled_task_xml(&deep).expect("truncated task xml must surface");
+        assert!(parsed_deep.truncated, "MAX_XML_DEPTH overflow must set truncated");
     }
 
     #[test]
