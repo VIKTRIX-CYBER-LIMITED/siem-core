@@ -109,11 +109,15 @@ pub(crate) struct RootWalkMeta {
     pub unreadable_dirs: usize,
     pub unreadable_entries: usize,
     pub reparse_skipped: usize,
+    pub excluded_dirs: usize,
     pub skipped_scopes: Vec<String>,
 }
 
 fn is_defender_programdata_subtree(path: &Path) -> bool {
-    let low = path.to_string_lossy().to_ascii_lowercase();
+    let low = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
     low.ends_with(r"\programdata\microsoft\windows defender")
         || low.contains(r"\programdata\microsoft\windows defender\")
 }
@@ -192,6 +196,13 @@ pub(crate) fn collect_dir_entries_bounded(
         }
         if meta.is_dir() {
             if is_defender_programdata_subtree(&path) {
+                out.excluded_dirs += 1;
+                if out.skipped_scopes.len() < MAX_SKIPPED_SCOPES {
+                    out.skipped_scopes.push(sanitize_field(
+                        &format!("defender_excluded:{}", path.display()),
+                        200,
+                    ));
+                }
                 continue;
             }
             if depth >= limits.max_depth {

@@ -559,6 +559,7 @@ fn scan_single_root(
         unreadable_dirs: 0,
         unreadable_entries: 0,
         reparse_skipped: 0,
+        excluded_dirs: 0,
         skipped_scopes: Vec::new(),
     };
     collect_dir_entries_bounded(&spec.path, 0, limits, root_deadline, &mut walk);
@@ -580,9 +581,11 @@ fn scan_single_root(
         || walk.deadline_hit
         || walk.unreadable_dirs > 0
         || walk.unreadable_entries > 0
-        || walk.reparse_skipped > 0;
+        || walk.reparse_skipped > 0
+        || walk.excluded_dirs > 0;
     let mut root_deadline_hit = walk.deadline_hit && Instant::now() >= deadline;
-    let mut root_skipped = walk.unreadable_dirs + walk.unreadable_entries + walk.reparse_skipped;
+    let mut root_skipped =
+        walk.unreadable_dirs + walk.unreadable_entries + walk.reparse_skipped + walk.excluded_dirs;
 
     if walk.metadata_truncated {
         acc.record_skip("root_metadata_cap", &root_label);
@@ -599,6 +602,9 @@ fn scan_single_root(
     if walk.reparse_skipped > 0 {
         acc.mark_truncated("reparse_skipped");
     }
+    if walk.excluded_dirs > 0 {
+        acc.mark_truncated("defender_excluded");
+    }
     for scope in &walk.skipped_scopes {
         let reason = scope
             .split_once(':')
@@ -606,6 +612,7 @@ fn scan_single_root(
                 "root_unreadable" => "root_unreadable",
                 "entry_unreadable" => "entry_unreadable",
                 "reparse_skipped" => "reparse_skipped",
+                "defender_excluded" => "defender_excluded",
                 "depth_cap" => "depth_cap",
                 _ => "root_unreadable",
             })
@@ -1103,6 +1110,42 @@ mod r_hunt1_engine_tests {
         assert!(v2["skipped_count"].as_u64().unwrap() >= 1);
         assert!(v2["truncation_reasons"].as_array().unwrap().iter().any(|r| r == "persist_file_cap"));
         assert!(v2["skipped_scopes"].as_array().unwrap().iter().any(|s| s.as_str().unwrap_or("").contains("persist_file_cap:") && s.as_str().unwrap_or("").contains("huge")));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ar2_4_defender_programdata_skip_recorded_and_not_clean() {
+        let base = std::env::temp_dir().join(format!("vindex-ar2-4-def-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let prog_data = base.join("ProgramData");
+        let def_dir = prog_data.join("Microsoft").join("Windows Defender");
+        fs::create_dir_all(&def_dir).unwrap();
+        fs::write(def_dir.join("planted.exe"), b"MZhidden").unwrap();
+
+        let h = TestHost {
+            disc: HuntDiscoveryResult {
+                roots: vec![HuntRootSpec { path: prog_data, priority: 3 }],
+                total_discovered: 1,
+                ..Default::default()
+            },
+            pers: HuntPersistenceResult::default(),
+            limits: HuntLimits::default(),
+            locked_name: None,
+        };
+        let q = HuntQuery {
+            sha256: Some("f".repeat(64)),
+            name: Some("planted.exe".into()),
+            persist: None,
+            parent: None,
+            extra_roots: vec![],
+        };
+        let v = run_q(&h, q);
+        assert_eq!(v["status"], "partial", "Defender skip must make hunt partial: {v}");
+        assert_eq!(v["clean"], false);
+        assert_eq!(v["scan_truncated"], true);
+        assert!(v["skipped_count"].as_u64().unwrap() >= 1);
+        assert!(v["truncation_reasons"].as_array().unwrap().iter().any(|r| r == "defender_excluded"));
+        assert!(v["skipped_scopes"].as_array().unwrap().iter().any(|s| s.as_str().unwrap_or("").starts_with("defender_excluded:")));
         let _ = fs::remove_dir_all(&base);
     }
 }
