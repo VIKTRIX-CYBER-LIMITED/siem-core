@@ -2,8 +2,8 @@ use crate::client_keys::LocalAgentIdentity;
 use crate::nonce::{replay_digest, NonceStore};
 use crate::pinned_keys::{ct_str_eq, lookup_pinned_key, PinnedKey};
 use crate::target::{
-    validate_hash_file_target, validate_inspect_process_modules_target,
-    validate_inspect_process_tree_sockets_target, validate_investigate_ip_target,
+    validate_hash_file_target, validate_hunt_ioc_target, validate_inspect_process_modules_target,
+    validate_inspect_process_tree_sockets_target, validate_investigate_ip_target, HuntQuery,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -19,7 +19,7 @@ pub const MAX_CLOCK_SKEW_SECONDS: i64 = 60;
 pub const NONCE_RETENTION_GRACE_SECONDS: i64 = 300;
 
 /// Closed compiled read-only action set (`hash_file`, `investigate_ip`,
-/// `inspect_process_modules`, `inspect_process_tree_sockets`).
+/// `inspect_process_modules`, `inspect_process_tree_sockets`, `hunt_ioc`).
 /// Zero shell interpreters, zero dynamic/arbitrary queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompiledAction {
@@ -27,6 +27,7 @@ pub enum CompiledAction {
     InvestigateIp { target_ip: IpAddr },
     InspectProcessModules { pid: u32, create_time_100ns: u64 },
     InspectProcessTreeSockets { pid: u32, max_depth: u8 },
+    HuntIoc(HuntQuery),
 }
 
 impl CompiledAction {
@@ -36,6 +37,7 @@ impl CompiledAction {
             Self::InvestigateIp { .. } => "investigate_ip",
             Self::InspectProcessModules { .. } => "inspect_process_modules",
             Self::InspectProcessTreeSockets { .. } => "inspect_process_tree_sockets",
+            Self::HuntIoc(_) => "hunt_ioc",
         }
     }
 }
@@ -278,6 +280,10 @@ pub fn verify_intent(
         "inspect_process_tree_sockets" => {
             let (pid, max_depth) = validate_inspect_process_tree_sockets_target(&raw.target)?;
             CompiledAction::InspectProcessTreeSockets { pid, max_depth }
+        }
+        "hunt_ioc" => {
+            let query = validate_hunt_ioc_target(&raw.target)?;
+            CompiledAction::HuntIoc(query)
         }
         _ => return Err("unsupported_action"),
     };

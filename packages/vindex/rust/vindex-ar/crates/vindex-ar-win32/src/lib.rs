@@ -8,10 +8,13 @@
 mod authenticode;
 mod file_walk;
 mod harden;
+mod hunt_os;
 mod network;
 mod process;
 #[cfg(windows)]
 mod util;
+#[cfg(windows)]
+mod win_hunt;
 
 pub use authenticode::{verify_authenticode, AuthenticodeInfo};
 pub use file_walk::{
@@ -20,6 +23,22 @@ pub use file_walk::{
     HandleMetadata,
 };
 pub use harden::harden_process;
+pub use hunt_os::{
+    collect_linux_persistence_in, decode_xml_bytes, discover_linux_hunt_roots_in,
+    extract_iis_module_entries, extract_task_xml_action, is_excluded_linux_top_dir,
+    is_excluded_windows_top_dir, order_hunt_roots, HuntDiscoveryResult, HuntPersistenceEntry,
+    HuntProcessEntry, HuntRootSpec, LINUX_OS_TOP_LEVEL_EXCLUDES, WINDOWS_OS_TOP_LEVEL_EXCLUDES,
+};
+#[cfg(not(windows))]
+pub use hunt_os::{
+    collect_hunt_persistence, discover_hunt_roots, enumerate_hunt_processes, is_reparse_metadata,
+    open_hunt_file,
+};
+#[cfg(windows)]
+pub use win_hunt::{
+    collect_hunt_persistence, discover_hunt_roots, enumerate_hunt_processes, is_reparse_metadata,
+    open_hunt_file,
+};
 pub use network::{
     list_sockets_for_pids, lookup_tcp_owner, map_tcp_state_ocsf, ntohs_u32, ProcessSocket,
     TcpOwner,

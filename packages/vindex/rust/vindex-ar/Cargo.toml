@@ -7,7 +7,7 @@ name = "vindex-ar"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Vindex one-shot Ed25519-verified static active-response binary (v1: hash_file, investigate_ip, inspect_process_modules, inspect_process_tree_sockets)"
+description = "Vindex one-shot Ed25519-verified static active-response binary (v1: hash_file, investigate_ip, inspect_process_modules, inspect_process_tree_sockets, hunt_ioc)"
 publish = false
 
 [lib]

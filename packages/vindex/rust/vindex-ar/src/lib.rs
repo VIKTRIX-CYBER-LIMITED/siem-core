@@ -2,6 +2,7 @@
 
 pub mod client_keys;
 pub mod envelope;
+pub mod hunt;
 pub mod inspect;
 pub mod nonce;
 pub mod pinned_keys;
@@ -10,6 +11,7 @@ pub mod target;
 
 use client_keys::LocalAgentIdentity;
 use envelope::{verify_intent, CompiledAction, OuterEchoes, RawArIntent, VerifiedIntent};
+use hunt::{run_hunt_ioc, HuntLimits};
 use inspect::{run_inspect_process_modules, run_inspect_process_tree_sockets};
 use nonce::NonceStore;
 use pinned_keys::PinnedKey;
@@ -22,9 +24,11 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use vindex_ar_win32::{
-    AuthenticodeInfo, ProcessModulesSnapshot, ProcessSocket, ProcessTreeSnapshot, TcpOwner,
+    AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceEntry, HuntProcessEntry,
+    ProcessModulesSnapshot, ProcessSocket, ProcessTreeSnapshot, TcpOwner,
 };
 
 pub const MAX_STDIN_BYTES: usize = 65_536;
@@ -53,6 +57,35 @@ pub trait EndpointHost {
         pids: &[u32],
         max_sockets: usize,
     ) -> Result<(Vec<ProcessSocket>, bool), &'static str>;
+    fn hunt_os_name(&self) -> &'static str {
+        if cfg!(windows) {
+            "windows"
+        } else {
+            "linux"
+        }
+    }
+    fn hunt_limits(&self) -> HuntLimits {
+        HuntLimits::default()
+    }
+    fn discover_hunt_roots(&self, extra_roots: &[String], max_roots: usize) -> HuntDiscoveryResult {
+        vindex_ar_win32::discover_hunt_roots(extra_roots, max_roots)
+    }
+    fn enumerate_hunt_processes(
+        &self,
+        max_procs: usize,
+    ) -> Result<(Vec<HuntProcessEntry>, bool), &'static str> {
+        vindex_ar_win32::enumerate_hunt_processes(max_procs)
+    }
+    fn collect_hunt_persistence(
+        &self,
+        deadline: Instant,
+        max_items: usize,
+    ) -> (Vec<HuntPersistenceEntry>, usize, bool, bool) {
+        vindex_ar_win32::collect_hunt_persistence(deadline, max_items)
+    }
+    fn open_hunt_file(&self, path: &Path) -> Result<File, &'static str> {
+        vindex_ar_win32::open_hunt_file(path)
+    }
 }
 
 pub struct NativeEndpointHost;
@@ -403,6 +436,7 @@ pub fn execute_stdin_line(
         "investigate_ip" => "investigate_ip",
         "inspect_process_modules" => "inspect_process_modules",
         "inspect_process_tree_sockets" => "inspect_process_tree_sockets",
+        "hunt_ioc" => "hunt_ioc",
         _ => "unknown",
     };
 
@@ -475,6 +509,9 @@ pub fn execute_stdin_line(
                 body.pid = Some(*pid);
                 body.max_depth = Some(*max_depth);
             }
+            CompiledAction::HuntIoc(_) => {
+                body.ocsf_class_uids = vec![6007];
+            }
         }
         return finish_outcome(0, true, None, body, receipt_key.as_deref());
     }
@@ -515,5 +552,12 @@ pub fn execute_stdin_line(
                 receipt_key.as_deref(),
             )
         }
+        CompiledAction::HuntIoc(query) => run_hunt_ioc(
+            &verified,
+            &echoes.alert_id,
+            query,
+            host,
+            receipt_key.as_deref(),
+        ),
     }
 }

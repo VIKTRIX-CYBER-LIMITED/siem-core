@@ -99,6 +99,32 @@ pub struct SocketReceipt {
     pub direction_id: u8,
 }
 
+/// One IOC hit returned by `hunt_ioc` (OCSF 6007).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HuntHitReceipt {
+    pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub subtype: String,
+    pub location: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// Per-root coverage accounting for `hunt_ioc` (F4: makes truncation/deadline explicit).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HuntRootCoverageReceipt {
+    pub root: String,
+    pub priority: u8,
+    pub files_discovered: usize,
+    pub files_scanned: usize,
+    pub files_hashed: usize,
+    pub hits: usize,
+    pub truncated: bool,
+    pub deadline_reached: bool,
+    pub completed: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ArReceiptBody {
     pub vindex_ar_v: u8,
@@ -156,6 +182,36 @@ pub struct ArReceiptBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sockets_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_reached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation_reasons: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roots_discovered: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roots_completed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_coverage: Option<Vec<HuntRootCoverageReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_scopes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanned_processes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanned_persistence: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanned_files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hashed_files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hits: Option<Vec<HuntHitReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -201,6 +257,21 @@ impl ArReceiptBody {
             processes_truncated: None,
             sockets: None,
             sockets_truncated: None,
+            os: None,
+            hit_count: None,
+            clean: None,
+            scan_truncated: None,
+            deadline_reached: None,
+            truncation_reasons: None,
+            roots_discovered: None,
+            roots_completed: None,
+            root_coverage: None,
+            checked_scopes: None,
+            scanned_processes: None,
+            scanned_persistence: None,
+            scanned_files: None,
+            hashed_files: None,
+            hits: None,
             error: None,
         }
     }

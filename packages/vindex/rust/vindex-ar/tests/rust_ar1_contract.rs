@@ -10,23 +10,30 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 use vindex_ar::client_keys::LocalAgentIdentity;
 use vindex_ar::envelope::{canonical_intent_bytes, RawArIntent};
+use vindex_ar::hunt::HuntLimits;
 use vindex_ar::nonce::MemoryNonceStore;
 use vindex_ar::pinned_keys::PinnedKey;
 use vindex_ar::receipt::{
-    redact_cmdline, serialize_receipt_parts, ArReceiptBody, ModuleReceipt, ReceiptMeta,
-    MAX_CMDLINE_LEN, MAX_RECEIPT_PARTS, MAX_RECEIPT_PART_BYTES, MAX_RECEIPT_TOTAL_BYTES,
+    redact_cmdline, serialize_receipt_parts, ArReceiptBody, HuntHitReceipt,
+    HuntRootCoverageReceipt, ModuleReceipt, ReceiptMeta, MAX_CMDLINE_LEN, MAX_RECEIPT_PARTS,
+    MAX_RECEIPT_PART_BYTES, MAX_RECEIPT_TOTAL_BYTES,
 };
 use vindex_ar::target::{
-    validate_inspect_process_modules_target, validate_inspect_process_tree_sockets_target,
+    validate_hunt_ioc_target, validate_inspect_process_modules_target,
+    validate_inspect_process_tree_sockets_target,
 };
 use vindex_ar::{execute_stdin_line, EndpointHost};
 use vindex_ar_win32::{
-    is_protected_process_name, map_integrity_rid, map_tcp_state_ocsf, ntohs_u32,
-    resolve_process_tree, AuthenticodeInfo, LoadedModule, ProcessModulesSnapshot,
-    ProcessSnapshotEntry, ProcessSocket, TcpOwner,
+    collect_linux_persistence_in, decode_xml_bytes, discover_linux_hunt_roots_in,
+    extract_iis_module_entries, extract_task_xml_action, is_excluded_windows_top_dir,
+    is_protected_process_name, map_integrity_rid, map_tcp_state_ocsf, ntohs_u32, order_hunt_roots,
+    resolve_process_tree, AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceEntry,
+    HuntProcessEntry, HuntRootSpec, LoadedModule, ProcessModulesSnapshot, ProcessSnapshotEntry,
+    ProcessSocket, TcpOwner,
 };
 
 const TENANT_UUID: &str = "00000000-0000-4000-8000-000000000001";
@@ -717,4 +724,454 @@ fn inspect_process_tree_sockets_resolves_ancestry_descendants_sockets_and_bounds
     assert_eq!(map_tcp_state_ocsf(2), ("LISTEN", 10, 1));
     assert_eq!(map_integrity_rid(0x3000), ("High", 4));
     assert_eq!(map_integrity_rid(0x4000), ("System", 5));
+}
+
+struct FakeHuntHost {
+    os_name: &'static str,
+    roots: Vec<HuntRootSpec>,
+    roots_truncated: bool,
+    procs: Vec<HuntProcessEntry>,
+    persistence: Vec<HuntPersistenceEntry>,
+    limits: HuntLimits,
+}
+
+impl EndpointHost for FakeHuntHost {
+    fn open_verified_file(&self, _: &str) -> Result<(File, String), &'static str> { Err("unused") }
+    fn read_zone_identifier(&self, _: &File) -> Option<String> { None }
+    fn verify_authenticode(&self, _: &str, _: Option<&File>) -> AuthenticodeInfo { AuthenticodeInfo::default() }
+    fn lookup_tcp_owner(&self, _: IpAddr) -> Result<Option<TcpOwner>, &'static str> { Err("unused") }
+    fn enumerate_process_modules(&self, _: u32, _: u64) -> Result<ProcessModulesSnapshot, &'static str> { Err("unused") }
+    fn snapshot_process_tree(&self, _: u32, _: u8, _: usize) -> Result<vindex_ar_win32::ProcessTreeSnapshot, &'static str> { Err("unused") }
+    fn list_sockets_for_pids(&self, _: &[u32], _: usize) -> Result<(Vec<ProcessSocket>, bool), &'static str> { Err("unused") }
+    fn hunt_os_name(&self) -> &'static str { self.os_name }
+    fn hunt_limits(&self) -> HuntLimits { self.limits.clone() }
+    fn discover_hunt_roots(&self, extra_roots: &[String], max_roots: usize) -> HuntDiscoveryResult {
+        let mut out: Vec<HuntRootSpec> = extra_roots
+            .iter()
+            .map(|r| HuntRootSpec { path: PathBuf::from(r), priority: 0 })
+            .collect();
+        out.extend(self.roots.clone());
+        let total = out.len();
+        let trunc = self.roots_truncated || total > max_roots;
+        out.truncate(max_roots);
+        HuntDiscoveryResult { roots: out, total_discovered: total, truncated: trunc }
+    }
+    fn enumerate_hunt_processes(&self, _: usize) -> Result<(Vec<HuntProcessEntry>, bool), &'static str> { Ok((self.procs.clone(), false)) }
+    fn collect_hunt_persistence(&self, _: Instant, _: usize) -> (Vec<HuntPersistenceEntry>, usize, bool, bool) { (self.persistence.clone(), self.persistence.len(), false, false) }
+    fn open_hunt_file(&self, path: &Path) -> Result<File, &'static str> { vindex_ar_win32::open_hunt_file(path) }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn run_signed_hunt(
+    sk: &SigningKey,
+    pinned: &PinnedKey,
+    id: &LocalAgentIdentity,
+    nonces: &mut MemoryNonceStore,
+    host: &dyn EndpointHost,
+    target: &str,
+    nonce: &str,
+) -> (i32, Value) {
+    let (env, inc_ref) = signed_execd(sk, pinned, id, "hunt_ioc", target, nonce);
+    let out = execute_stdin_line(
+        &env.to_string(),
+        std::slice::from_ref(pinned),
+        Ok(id),
+        nonces,
+        host,
+        NOW_UNIX,
+        false,
+    );
+    let key = id.derive_receipt_key(&inc_ref).unwrap();
+    (out.exit_code, reassemble_parts(&out.receipt_lines, &key))
+}
+
+#[test]
+fn hunt_ioc_deadline_truncation_never_clean_and_renamed_pe_elf_found_by_hash() {
+    let base = std::env::temp_dir().join(format!("vindex-hunt1-f4-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let (ra, rb, rl, outside) = (
+        base.join("root_a"),
+        base.join("root_b"),
+        base.join("root_last"),
+        base.join("outside_secret"),
+    );
+    for d in [&ra, &rb, &rl, &outside] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    // Renamed PE (unknown extension .cache) + renamed ELF + same-name decoy + symlink trap.
+    let pe_bytes = b"MZ\x90\x00BENIGN_PE_FIXTURE_PAYLOAD_HUNT1_PE";
+    let elf_bytes = b"\x7fELF\x02\x01\x01\x00BENIGN_ELF_FIXTURE_PAYLOAD_HUNT1";
+    let decoy_bytes = b"not the same bytes for decoy";
+    let pe_sha = sha256_hex(pe_bytes);
+    let elf_sha = sha256_hex(elf_bytes);
+    fs::write(ra.join("benign_a.txt"), b"hello a").unwrap();
+    fs::write(rb.join("benign_b.txt"), b"hello b").unwrap();
+    fs::write(rl.join("ledger_cache.blob"), pe_bytes).unwrap();
+    fs::write(rl.join("libdata.cache"), elf_bytes).unwrap();
+    fs::write(rl.join("original_tool.exe"), decoy_bytes).unwrap();
+    fs::write(outside.join("original_tool_outside.exe"), pe_bytes).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, ra.join("escape_link")).unwrap();
+
+    let sk = SigningKey::from_bytes(&[71u8; 32]);
+    let pinned = PinnedKey::from_raw(sk.verifying_key().to_bytes());
+    let id = LocalAgentIdentity::parse_client_keys(CLIENT_KEYS_007).unwrap();
+    let mut nonces = MemoryNonceStore::default();
+    let specs = vec![
+        HuntRootSpec { path: ra.clone(), priority: 1 },
+        HuntRootSpec { path: rb.clone(), priority: 2 },
+        HuntRootSpec { path: rl.clone(), priority: 3 },
+    ];
+
+    // 1. F4 tiny deadline: target sits in last root -> MUST report partial, NEVER clean=true.
+    let tiny_limits = HuntLimits { deadline: Duration::ZERO, ..Default::default() };
+    let host_tiny = FakeHuntHost {
+        os_name: "linux", roots: specs.clone(), roots_truncated: false,
+        procs: vec![], persistence: vec![], limits: tiny_limits,
+    };
+    let (rc, r_tiny) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host_tiny,
+        &format!("sha256={pe_sha},name=-,persist=-,parent=-"),
+        "a1000000000000000000000000000001",
+    );
+    assert_eq!((rc, &r_tiny["status"], &r_tiny["clean"]), (0, &json!("partial"), &json!(false)));
+    assert_eq!((&r_tiny["scan_truncated"], &r_tiny["deadline_reached"]), (&json!(true), &json!(true)));
+    assert_eq!((&r_tiny["hit_count"], &r_tiny["roots_discovered"], &r_tiny["roots_completed"]), (&json!(0), &json!(3), &json!(0)));
+    assert_eq!((&r_tiny["root_coverage"][2]["completed"], &r_tiny["ocsf_class_uids"]), (&json!(false), &json!([6007])));
+
+    // 1b. F4 mid-walk total-file cap: root_a completes, root_last is cut off -> partial, NEVER clean=true.
+    let cap_limits = HuntLimits { max_total_files: 1, ..Default::default() };
+    let host_cap = FakeHuntHost {
+        os_name: "linux", roots: specs.clone(), roots_truncated: false,
+        procs: vec![], persistence: vec![], limits: cap_limits,
+    };
+    let (rc, r_cap) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host_cap,
+        &format!("sha256={pe_sha},name=-,persist=-,parent=-"),
+        "a1000000000000000000000000000007",
+    );
+    assert_eq!((rc, &r_cap["status"], &r_cap["clean"], &r_cap["scan_truncated"]), (0, &json!("partial"), &json!(false), &json!(true)));
+    assert_eq!((&r_cap["roots_discovered"], &r_cap["roots_completed"]), (&json!(3), &json!(1)));
+    assert_eq!((&r_cap["root_coverage"][0]["completed"], &r_cap["root_coverage"][2]["completed"]), (&json!(true), &json!(false)));
+
+    // 2. Normal deadline: hash hunt finds renamed PE via MZ magic probe, ignores symlink & decoy.
+    let host_full = FakeHuntHost {
+        os_name: "linux", roots: specs, roots_truncated: false,
+        procs: vec![], persistence: vec![], limits: HuntLimits::default(),
+    };
+    let (rc, r_pe) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host_full,
+        &format!("sha256={pe_sha},name=-,persist=-,parent=-"),
+        "a1000000000000000000000000000002",
+    );
+    assert_eq!((rc, &r_pe["status"], &r_pe["clean"], &r_pe["scan_truncated"]), (0, &json!("ok"), &json!(false), &json!(false)));
+    assert_eq!((&r_pe["hit_count"], &r_pe["hits"][0]["kind"], &r_pe["hits"][0]["sha256"]), (&json!(1), &json!("file_hash"), &json!(pe_sha)));
+    assert!(r_pe["hits"][0]["location"].as_str().unwrap().ends_with("ledger_cache.blob"));
+    assert_eq!(r_pe["roots_completed"], 3);
+
+    // 3. Renamed ELF found by exact SHA-256 via \x7fELF magic probe.
+    let (rc, r_elf) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host_full,
+        &format!("sha256={elf_sha},name=-,persist=-,parent=-"),
+        "a1000000000000000000000000000003",
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(r_elf["hit_count"], 1);
+    assert!(r_elf["hits"][0]["location"].as_str().unwrap().ends_with("libdata.cache"));
+
+    // 4. Name hunt does NOT find renamed PE, matches only same-name decoy, skips symlink outside.
+    let (rc, r_name) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host_full,
+        "sha256=-,name=original_tool,persist=-,parent=-",
+        "a1000000000000000000000000000004",
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(r_name["hit_count"], 1);
+    assert_eq!(r_name["hits"][0]["kind"], "file_name");
+    assert!(r_name["hits"][0]["location"].as_str().unwrap().ends_with("original_tool.exe"));
+
+    // 5. Complete clean scan reports clean=true, scan_truncated=false, status=ok.
+    let (rc, r_clean) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host_full,
+        &format!("sha256={},name=-,persist=-,parent=-", "f".repeat(64)),
+        "a1000000000000000000000000000005",
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(r_clean["status"], "ok");
+    assert_eq!(r_clean["clean"], true);
+    assert_eq!(r_clean["scan_truncated"], false);
+    assert_eq!(r_clean["hit_count"], 0);
+
+    // 6. Cross-agent refusal (002 envelope sent to 007 -> incarnation_mismatch, HMAC valid).
+    let id_002 = LocalAgentIdentity::parse_client_keys(
+        "002 VIKT0R any fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\n",
+    )
+    .unwrap();
+    let (env_002, _) = signed_execd(
+        &sk, &pinned, &id_002, "hunt_ioc", "sha256=-,name=probe,persist=-,parent=-",
+        "a1000000000000000000000000000006",
+    );
+    let out_x = execute_stdin_line(
+        &env_002.to_string(),
+        std::slice::from_ref(&pinned),
+        Ok(&id),
+        &mut nonces,
+        &host_full,
+        NOW_UNIX,
+        false,
+    );
+    assert_eq!(out_x.exit_code, 2);
+    assert_eq!(out_x.error, Some("incarnation_mismatch"));
+    let key_007 = id.derive_receipt_key(&id.compute_incarnation_ref(TENANT_UUID, MANAGER_ID).unwrap()).unwrap();
+    let rec_x = verify_part_hmac(&out_x.receipt_lines[0], &key_007);
+    assert_eq!(rec_x["status"], "refused");
+    assert_eq!(rec_x["error"], "incarnation_mismatch");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn hunt_ioc_variant_dense_script_webshell_extra_roots_and_os_excludes() {
+    let base = std::env::temp_dir().join(format!("vindex-hunt1-vac-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let dense = base.join("dense_dir");
+    let fake_root = base.join("fake_linux_root");
+    let web_app = fake_root.join("var/www/app_portal");
+    fs::create_dir_all(&dense).unwrap();
+    for rel in ["tmp", "var/www/app_portal", "srv", "opt", "home/alice", "custom_drop", "etc", "usr"] {
+        fs::create_dir_all(fake_root.join(rel)).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(fake_root.join("etc"), fake_root.join("sym_drop")).unwrap();
+
+    // VAC-H1-1: 650 old decoy files (mtime = now - 30d) + 1 newest .aspx + 1 newest .ps1 (no MZ/ELF).
+    let old_time = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    for i in 0..650usize {
+        let fp = dense.join(format!("old_{i:04}.txt"));
+        let mut f = File::create(&fp).unwrap();
+        f.write_all(b"old decoy").unwrap();
+        let _ = f.set_modified(old_time);
+    }
+    let aspx_bytes = b"<%@ Page Language=\"C#\" %><!-- harmless hunt1 webshell probe -->";
+    let ps1_bytes = b"# harmless hunt1 powershell script probe\nWrite-Output 'ok'\n";
+    let aspx_sha = sha256_hex(aspx_bytes);
+    let ps1_sha = sha256_hex(ps1_bytes);
+    fs::write(dense.join("handler_probe.aspx"), aspx_bytes).unwrap();
+    fs::write(dense.join("loader_probe.ps1"), ps1_bytes).unwrap();
+    let web_mod_bytes = b"\x7fELF\x02\x01\x01\x00WEB_PORTAL_SO_PROBE";
+    let web_mod_sha = sha256_hex(web_mod_bytes);
+    fs::write(web_app.join("mod_probe.so"), web_mod_bytes).unwrap();
+
+    let sk = SigningKey::from_bytes(&[73u8; 32]);
+    let pinned = PinnedKey::from_raw(sk.verifying_key().to_bytes());
+    let id = LocalAgentIdentity::parse_client_keys(CLIENT_KEYS_007).unwrap();
+    let mut nonces = MemoryNonceStore::default();
+    let host = FakeHuntHost {
+        os_name: "linux",
+        roots: vec![HuntRootSpec { path: dense.clone(), priority: 1 }],
+        roots_truncated: false,
+        procs: vec![],
+        persistence: vec![],
+        limits: HuntLimits::default(),
+    };
+
+    // Newest-mtime ordering surfaces .aspx and .ps1 inside >600-file dir AND flags partial truncation.
+    let (rc, r_aspx) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host,
+        &format!("sha256={aspx_sha},name=-,persist=-,parent=-"),
+        "b2000000000000000000000000000001",
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(r_aspx["hit_count"], 1);
+    assert_eq!(r_aspx["hits"][0]["kind"], "file_hash");
+    assert!(r_aspx["hits"][0]["location"].as_str().unwrap().ends_with("handler_probe.aspx"));
+    assert_eq!(r_aspx["scan_truncated"], true);
+    assert_eq!(r_aspx["clean"], false);
+    assert_eq!(r_aspx["status"], "partial");
+    assert_eq!(r_aspx["root_coverage"][0]["files_discovered"], 652);
+    assert_eq!(r_aspx["root_coverage"][0]["files_scanned"], 600);
+
+    let (rc, r_ps1) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host,
+        &format!("sha256={ps1_sha},name=-,persist=-,parent=-"),
+        "b2000000000000000000000000000002",
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(r_ps1["hit_count"], 1);
+    assert!(r_ps1["hits"][0]["location"].as_str().unwrap().ends_with("loader_probe.ps1"));
+
+    // VAC-H1-2: scoped extra_roots finds web-root artefact; Windows OS exclude list closes HUNT-SCOPE-BREADTH.
+    let host_extra = FakeHuntHost {
+        os_name: "linux",
+        roots: vec![],
+        roots_truncated: false,
+        procs: vec![],
+        persistence: vec![],
+        limits: HuntLimits::default(),
+    };
+    let web_app_str = web_app.to_string_lossy().into_owned();
+    let (rc, r_web) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host_extra,
+        &format!("sha256={web_mod_sha},name=-,persist=-,parent=-,roots={web_app_str}"),
+        "b2000000000000000000000000000003",
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(r_web["hit_count"], 1);
+    assert_eq!(r_web["scan_truncated"], false);
+    assert_eq!(r_web["root_coverage"][0]["priority"], 0);
+
+    for excluded in ["Windows", "Program Files", "Program Files (x86)", "Program Files (Arm)", "XboxGames", "WindowsApps", "inetpub", "$Recycle.Bin"] {
+        assert!(is_excluded_windows_top_dir(excluded), "{excluded} must be excluded");
+    }
+    assert!(!is_excluded_windows_top_dir("CustomDrop"));
+    let ordered = order_hunt_roots(
+        vec![PathBuf::from(r"C:\Program Files\VendorApp")],
+        vec![PathBuf::from(r"C:\Users\Public"), PathBuf::from(r"C:\inetpub\wwwroot")],
+        vec![PathBuf::from(r"C:\Users\alice\Downloads")],
+        vec![(PathBuf::from(r"C:\OldDir"), 100), (PathBuf::from(r"C:\NewDrop"), 900)],
+        48,
+        true,
+    );
+    assert_eq!(ordered.roots[0].priority, 0);
+    assert_eq!(ordered.roots[1].priority, 1);
+    assert_eq!(ordered.roots[3].priority, 2);
+    assert_eq!(ordered.roots[4].path, PathBuf::from(r"C:\NewDrop"));
+    assert_eq!(ordered.roots[5].path, PathBuf::from(r"C:\OldDir"));
+
+    let linux_disc = discover_linux_hunt_roots_in(&fake_root, &[], 48);
+    let linux_strs: Vec<String> = linux_disc.roots.iter().map(|r| r.path.to_string_lossy().into_owned()).collect();
+    assert!(linux_strs.iter().any(|s| s.ends_with("/var/www")));
+    assert!(linux_strs.iter().any(|s| s.ends_with("/home/alice")));
+    assert!(linux_strs.iter().any(|s| s.ends_with("/custom_drop")));
+    assert!(!linux_strs.iter().any(|s| s.ends_with("/etc") || s.ends_with("/usr") || s.ends_with("/sym_drop")));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn hunt_ioc_variant_wider_persistence_target_negatives_and_chunked_receipt() {
+    let base = std::env::temp_dir().join(format!("vindex-hunt1-pers-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    for rel in ["etc/cron.d", "home/alice/.ssh", "home/alice/.config/systemd/user"] {
+        fs::create_dir_all(base.join(rel)).unwrap();
+    }
+    // VAC-H1-3 Linux persistence fixtures (zero Run keys).
+    let marker = "vindex-persist-marker-99";
+    fs::write(base.join("etc/ld.so.preload"), format!("/opt/lib/{marker}.so\n")).unwrap();
+    fs::write(base.join("home/alice/.ssh/authorized_keys"), format!("ssh-ed25519 AAAA {marker}\n")).unwrap();
+    fs::write(base.join("home/alice/.config/systemd/user/sync.service"), format!("ExecStart=/usr/bin/{marker}\n")).unwrap();
+    fs::write(base.join("etc/cron.d/nightly"), format!("* * * * * root /opt/{marker}\n")).unwrap();
+
+    let (linux_entries, scanned, trunc, d_hit) =
+        collect_linux_persistence_in(&base, Instant::now() + Duration::from_secs(5), 128);
+    assert!(!trunc && !d_hit && scanned >= 4);
+
+    // Windows IIS config redaction (zero machineKey/connectionStrings leaked) + Task XML UTF-16.
+    let iis_xml = r#"<configuration><connectionStrings><add name="db" connectionString="Password=TOPSECRET_DB"/></connectionStrings>
+<system.web><machineKey decryptionKey="TOPSECRET_MKEY"/></system.web>
+<globalModules><add name="CustomRewrite" image="C:\App\vindex-persist-marker-99.dll"/></globalModules></configuration>"#;
+    let iis_entries = extract_iis_module_entries(iis_xml, r"C:\Windows\System32\inetsrv\config\applicationHost.config");
+    assert_eq!(iis_entries.len(), 1);
+    assert!(!iis_entries[0].detail.contains("TOPSECRET"));
+    let mut task_utf16: Vec<u8> = vec![0xFF, 0xFE];
+    for u in "<Task><Actions><ComHandler><ClassId>{11112222-3333-4444-8555-666677778888}</ClassId><Data>vindex-persist-marker-99</Data></ComHandler></Actions></Task>".encode_utf16() {
+        task_utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let (t_cmd, t_args) = extract_task_xml_action(&decode_xml_bytes(&task_utf16)).unwrap();
+    assert!(t_cmd.starts_with("com:{11112222"));
+    assert_eq!(t_args, marker);
+
+    // Combine Linux + COM hijack + process parent chain into signed hunt_ioc runs.
+    let mut all_pers = linux_entries;
+    all_pers.push(HuntPersistenceEntry {
+        subtype: "com_hijack",
+        location: r"HKU\S-1-5-21-1001\Software\Classes\CLSID\{11112222-3333-4444-8555-666677778888}\InprocServer32".to_string(),
+        detail: format!(r"C:\App\{marker}.dll"),
+    });
+    all_pers.extend(iis_entries);
+
+    let host = FakeHuntHost {
+        os_name: "linux",
+        roots: vec![],
+        roots_truncated: false,
+        procs: vec![
+            HuntProcessEntry { pid: 500, ppid: 1, exe_name: "svc_launcher".into(), image_path: "/opt/svc_launcher".into(), cmd_line: "".into() },
+            HuntProcessEntry { pid: 501, ppid: 500, exe_name: "worker".into(), image_path: "/opt/worker".into(), cmd_line: "/opt/worker --password SuperSecret999".into() },
+        ],
+        persistence: all_pers,
+        limits: HuntLimits::default(),
+    };
+    let sk = SigningKey::from_bytes(&[79u8; 32]);
+    let pinned = PinnedKey::from_raw(sk.verifying_key().to_bytes());
+    let id = LocalAgentIdentity::parse_client_keys(CLIENT_KEYS_007).unwrap();
+    let mut nonces = MemoryNonceStore::default();
+
+    let (rc, r_pers) = run_signed_hunt(
+        &sk, &pinned, &id, &mut nonces, &host,
+        &format!("sha256=-,name=-,persist={marker},parent=svc_launcher"),
+        "c3000000000000000000000000000001",
+    );
+    assert_eq!(rc, 0);
+    let hits = r_pers["hits"].as_array().unwrap();
+    let subtypes: Vec<&str> = hits.iter().map(|h| h["subtype"].as_str().unwrap()).collect();
+    for want in ["ld_preload", "ssh_authorized_keys", "systemd_user_unit", "cron", "com_hijack", "iis_module", "process_parent"] {
+        assert!(subtypes.contains(&want), "missing subtype {want} in {subtypes:?}");
+    }
+    assert!(!r_pers.to_string().contains("SuperSecret999"));
+
+    // Target validator negative refusals (fail closed).
+    for (bad, err) in [
+        ("sha256=-,name=-,persist=-,parent=-", "empty_hunt_query"),
+        (&format!("sha256={},name=-,persist=-,parent=-", "A".repeat(64)), "invalid_target"),
+        ("sha256=-,name=ok,persist=-,parent=-,roots=C:\\Windows\\System32\\config", "sensitive_path_denied"),
+        ("sha256=-,name=ok,persist=-,parent=-,roots=C:\\Windows\\WinSxS", "sensitive_path_denied"),
+        ("sha256=-,name=ok,persist=-,parent=-,roots=C:\\Program Files", "hunt_root_denied"),
+        ("sha256=-,name=ok,persist=-,parent=-,roots=\\\\srv\\share", "invalid_hunt_root"),
+        ("sha256=-,name=ok,persist=-,parent=-,roots=/etc", "sensitive_path_denied"),
+        ("sha256=-,name=ok,persist=-,parent=-,roots=/tmp/../etc", "invalid_hunt_root"),
+        ("sha256=-,name=ok,persist=-,parent=-,roots=/a;/b;/c;/d;/e", "too_many_hunt_roots"),
+    ] {
+        assert_eq!(validate_hunt_ioc_target(bad).unwrap_err(), err, "target={bad}");
+    }
+    assert!(validate_hunt_ioc_target(r"sha256=-,name=ok,persist=-,parent=-,roots=C:\Program Files\VendorApp;C:\inetpub\wwwroot").is_ok());
+
+    // Dense hunt report chunks cleanly across 2..4 HMAC-authenticated parts <= 16 KiB each.
+    let key = [0x5Au8; 32];
+    let mut big = ArReceiptBody::base("hunt_ioc", true, "partial", test_meta("hunt-big"));
+    big.ocsf_class_uids = vec![6007];
+    big.os = Some("windows".into());
+    big.clean = Some(false);
+    big.scan_truncated = Some(true);
+    big.deadline_reached = Some(false);
+    big.hits = Some((0..48).map(|i| HuntHitReceipt {
+        kind: "file_hash".into(),
+        subtype: "exact_sha256".into(),
+        location: format!(r"C:\CustomStagingDir\SubFolder_{i:02}\renamed_payload_artifact_{i:02}.bin"),
+        detail: "size=368128".into(),
+        sha256: Some(format!("{i:064x}")),
+    }).collect());
+    big.hit_count = Some(48);
+    big.root_coverage = Some((0..30).map(|i| HuntRootCoverageReceipt {
+        root: format!(r"C:\CustomRoot_{i:02}\Staging"),
+        priority: 3,
+        files_discovered: 120,
+        files_scanned: 120,
+        files_hashed: 40,
+        hits: 1,
+        truncated: false,
+        deadline_reached: false,
+        completed: true,
+    }).collect());
+    let parts = serialize_receipt_parts(big, Some(&key));
+    assert!((2..=MAX_RECEIPT_PARTS).contains(&parts.len()), "parts={}", parts.len());
+    let assembled = reassemble_parts(&parts, &key);
+    assert_eq!(assembled["hit_count"], 48);
+    assert_eq!(assembled["clean"], false);
+    assert_eq!(assembled["scan_truncated"], true);
+
+    let _ = fs::remove_dir_all(&base);
 }

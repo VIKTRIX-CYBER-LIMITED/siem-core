@@ -4,8 +4,21 @@ pub const MAX_HASH_TARGET_LEN: usize = 512;
 pub const MAX_IP_TARGET_LEN: usize = 39;
 pub const MAX_MODULES_TARGET_LEN: usize = 64;
 pub const MAX_TREE_TARGET_LEN: usize = 32;
+pub const MAX_HUNT_TARGET_LEN: usize = 512;
+pub const MAX_HUNT_TOKEN_LEN: usize = 64;
+pub const MAX_HUNT_EXTRA_ROOTS: usize = 4;
+pub const MAX_HUNT_ROOT_LEN: usize = 180;
 pub const MIN_TREE_MAX_DEPTH: u8 = 1;
 pub const MAX_TREE_MAX_DEPTH: u8 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HuntQuery {
+    pub sha256: Option<String>,
+    pub name: Option<String>,
+    pub persist: Option<String>,
+    pub parent: Option<String>,
+    pub extra_roots: Vec<String>,
+}
 
 /// Exact 12 registered Windows image roots mirroring `core/provenance_claims.py`,
 /// `core/catalogues/safety_s0.toml` (`ar_hash_identity_roots`, `security_tool_services`),
@@ -282,4 +295,177 @@ pub fn validate_inspect_process_tree_sockets_target(raw: &str) -> Result<(u32, u
         return Err("invalid_max_depth");
     }
     Ok((pid, max_depth))
+}
+
+const HUNT_DENIED_WIN_PREFIXES: &[&str] = &[
+    r"\windows\system32\config",
+    r"\windows\syswow64\config",
+    r"\windows\ntds",
+    r"\windows\repair",
+    r"\windows\panther",
+    r"\windows\winsxs",
+];
+
+const HUNT_DENIED_WIN_EXACT: &[&str] = &[
+    r"\windows",
+    r"\windows\system32",
+    r"\windows\syswow64",
+    r"\program files",
+    r"\program files (x86)",
+    r"\program files (arm)",
+    r"\program files (arm64)",
+    r"\users",
+    r"\programdata",
+];
+
+const HUNT_DENIED_POSIX_PREFIXES: &[&str] = &[
+    "/proc", "/sys", "/dev", "/boot", "/etc", "/usr", "/lib", "/lib32", "/lib64", "/bin", "/sbin",
+    "/run",
+];
+
+fn validate_hunt_token(val: &str, max_len: usize) -> Result<Option<String>, &'static str> {
+    if val == "-" {
+        return Ok(None);
+    }
+    if val.is_empty() || val.len() > max_len {
+        return Err("invalid_target");
+    }
+    if !val
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid_target");
+    }
+    Ok(Some(val.to_string()))
+}
+
+fn validate_hunt_extra_root(raw: &str) -> Result<String, &'static str> {
+    if raw.len() < 2 || raw.len() > MAX_HUNT_ROOT_LEN || raw != raw.trim() {
+        return Err("invalid_hunt_root");
+    }
+    if raw.bytes().any(|b| !(0x20..=0x7E).contains(&b))
+        || raw
+            .bytes()
+            .any(|b| matches!(b, b',' | b';' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+    {
+        return Err("invalid_hunt_root");
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        if raw.contains('/') || raw[2..].contains(':') || raw.ends_with('\\') {
+            return Err("invalid_hunt_root");
+        }
+        for seg in raw[3..].split('\\') {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+                return Err("invalid_hunt_root");
+            }
+            let stem = seg.split('.').next().unwrap_or("").to_ascii_lowercase();
+            if RESERVED_DOS_NAMES.contains(&stem.as_str()) {
+                return Err("reserved_device_denied");
+            }
+        }
+        let low = raw.to_ascii_lowercase();
+        let no_drive = &low[2..];
+        if HUNT_DENIED_WIN_EXACT.contains(&no_drive) {
+            return Err("hunt_root_denied");
+        }
+        for prefix in HUNT_DENIED_WIN_PREFIXES {
+            if no_drive == *prefix
+                || (no_drive.starts_with(prefix)
+                    && no_drive.as_bytes().get(prefix.len()) == Some(&b'\\'))
+            {
+                return Err("sensitive_path_denied");
+            }
+        }
+        return Ok(raw.to_string());
+    }
+    if bytes[0] == b'/' {
+        if raw.contains('\\') || raw.ends_with('/') {
+            return Err("invalid_hunt_root");
+        }
+        for seg in raw[1..].split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err("invalid_hunt_root");
+            }
+        }
+        for prefix in HUNT_DENIED_POSIX_PREFIXES {
+            if raw == *prefix
+                || (raw.starts_with(prefix) && raw.as_bytes().get(prefix.len()) == Some(&b'/'))
+            {
+                return Err("sensitive_path_denied");
+            }
+        }
+        return Ok(raw.to_string());
+    }
+    Err("invalid_hunt_root")
+}
+
+/// Strictly validate canonical `hunt_ioc` target:
+/// `sha256=<64lowerhex|->,name=<tok|->,persist=<tok|->,parent=<tok|->[,roots=<r1>[;<r2>...]]`
+pub fn validate_hunt_ioc_target(raw: &str) -> Result<HuntQuery, &'static str> {
+    if raw.is_empty() {
+        return Err("missing_target");
+    }
+    if raw.len() > MAX_HUNT_TARGET_LEN {
+        return Err("target_oversized");
+    }
+    if raw != raw.trim() {
+        return Err("non_canonical_target");
+    }
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 4 && parts.len() != 5 {
+        return Err("invalid_target");
+    }
+    let sha_raw = parts[0].strip_prefix("sha256=").ok_or("invalid_target")?;
+    let name_raw = parts[1].strip_prefix("name=").ok_or("invalid_target")?;
+    let persist_raw = parts[2].strip_prefix("persist=").ok_or("invalid_target")?;
+    let parent_raw = parts[3].strip_prefix("parent=").ok_or("invalid_target")?;
+
+    let sha256 = if sha_raw == "-" {
+        None
+    } else if sha_raw.len() == 64
+        && sha_raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Some(sha_raw.to_string())
+    } else {
+        return Err("invalid_target");
+    };
+    let name = validate_hunt_token(name_raw, MAX_HUNT_TOKEN_LEN)?;
+    let persist = validate_hunt_token(persist_raw, MAX_HUNT_TOKEN_LEN)?;
+    let parent = validate_hunt_token(parent_raw, MAX_HUNT_TOKEN_LEN)?;
+
+    let mut extra_roots = Vec::new();
+    if parts.len() == 5 {
+        let roots_raw = parts[4].strip_prefix("roots=").ok_or("invalid_target")?;
+        if roots_raw.is_empty() {
+            return Err("invalid_hunt_root");
+        }
+        let items: Vec<&str> = roots_raw.split(';').collect();
+        if items.len() > MAX_HUNT_EXTRA_ROOTS {
+            return Err("too_many_hunt_roots");
+        }
+        for item in items {
+            let validated = validate_hunt_extra_root(item)?;
+            if extra_roots
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&validated))
+            {
+                return Err("duplicate_hunt_root");
+            }
+            extra_roots.push(validated);
+        }
+    }
+
+    if sha256.is_none() && name.is_none() && persist.is_none() && parent.is_none() {
+        return Err("empty_hunt_query");
+    }
+    Ok(HuntQuery {
+        sha256,
+        name,
+        persist,
+        parent,
+        extra_roots,
+    })
 }

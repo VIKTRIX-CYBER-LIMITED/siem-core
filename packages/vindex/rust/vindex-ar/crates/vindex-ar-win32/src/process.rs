@@ -524,7 +524,7 @@ mod imp {
     }
 
     #[allow(unsafe_code)]
-    fn collect_toolhelp_entries() -> Result<Vec<(u32, u32, String)>, &'static str> {
+    pub(crate) fn collect_toolhelp_entries() -> Result<Vec<(u32, u32, String)>, &'static str> {
         unsafe {
             let snap_raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap_raw.is_null() || snap_raw == INVALID_HANDLE_VALUE {
@@ -552,6 +552,21 @@ mod imp {
             }
             Ok(rows)
         }
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn query_image_and_cmdline_safe(pid: u32, exe_name: &str) -> (String, String) {
+        if pid == 0 || pid == 4 || is_protected_process_name(exe_name) {
+            return (String::new(), String::new());
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+        if h.is_null() {
+            return (String::new(), String::new());
+        }
+        let owned = OwnedWinHandle(h);
+        let img = query_image_from_handle(owned.0).unwrap_or_default();
+        let cmd = query_cmdline_from_handle(owned.0);
+        (img, cmd)
     }
 
     #[allow(unsafe_code)]
@@ -676,5 +691,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(crate) use imp::query_process_image;
+pub(crate) use imp::{
+    collect_toolhelp_entries, query_image_and_cmdline_safe, query_process_image,
+};
 pub use imp::{enumerate_process_modules, snapshot_process_tree};
