@@ -126,33 +126,47 @@ mod imp {
         }
     }
 
+    thread_local! {
+        static CAT_ADMIN_SHA256: std::cell::RefCell<Option<OwnedCatAdmin>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[allow(unsafe_code)]
+    fn with_cat_admin<T>(f: impl FnOnce(isize) -> Option<T>) -> Option<T> {
+        CAT_ADMIN_SHA256.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                let sha256_wide = to_wide("SHA256");
+                let mut cat_admin_raw: isize = 0;
+                let ok = unsafe {
+                    CryptCATAdminAcquireContext2(
+                        &mut cat_admin_raw,
+                        null(),
+                        sha256_wide.as_ptr(),
+                        null(),
+                        0,
+                    )
+                };
+                if ok == 0 || cat_admin_raw == 0 {
+                    return None;
+                }
+                *slot = Some(OwnedCatAdmin(cat_admin_raw));
+            }
+            let h = slot.as_ref()?.0;
+            f(h)
+        })
+    }
+
     #[allow(unsafe_code)]
     fn verify_catalog(path_wide: &[u16], file_handle: HANDLE) -> Option<AuthenticodeInfo> {
         const MAX_CATALOG_CANDIDATES: usize = 16;
         if !seek_handle_to_start(file_handle) {
             return None;
         }
-        unsafe {
-            let sha256_wide = to_wide("SHA256");
-            let mut cat_admin_raw: isize = 0;
-            if CryptCATAdminAcquireContext2(
-                &mut cat_admin_raw,
-                null(),
-                sha256_wide.as_ptr(),
-                null(),
-                0,
-            ) == 0
-                || cat_admin_raw == 0
-            {
-                return None;
-            }
-            // Keep `cat_admin` alive through `WinVerifyTrust` so `WINTRUST_CATALOG_INFO.hCatAdmin`
-            // carries the SHA-256 algorithm context for v2 Windows catalogs.
-            let cat_admin = OwnedCatAdmin(cat_admin_raw);
-
+        with_cat_admin(|cat_admin_h| unsafe {
             let mut hash_len: u32 = 0;
             let _ = CryptCATAdminCalcHashFromFileHandle2(
-                cat_admin.0,
+                cat_admin_h,
                 file_handle,
                 &mut hash_len,
                 null_mut(),
@@ -163,7 +177,7 @@ mod imp {
             }
             let mut hash_buf = vec![0u8; hash_len as usize];
             if CryptCATAdminCalcHashFromFileHandle2(
-                cat_admin.0,
+                cat_admin_h,
                 file_handle,
                 &mut hash_len,
                 hash_buf.as_mut_ptr(),
@@ -180,7 +194,7 @@ mod imp {
             let mut fallback: Option<AuthenticodeInfo> = None;
             for _ in 0..MAX_CATALOG_CANDIDATES {
                 let cat_info_hdl = CryptCATAdminEnumCatalogFromHash(
-                    cat_admin.0,
+                    cat_admin_h,
                     hash_buf.as_ptr(),
                     hash_len,
                     0,
@@ -210,7 +224,7 @@ mod imp {
                 wci.hMemberFile = file_handle;
                 wci.pbCalculatedFileHash = hash_buf.as_mut_ptr();
                 wci.cbCalculatedFileHash = hash_len;
-                wci.hCatAdmin = cat_admin.0;
+                wci.hCatAdmin = cat_admin_h;
 
                 let mut wtd: WINTRUST_DATA = zeroed();
                 wtd.cbStruct = size_of::<WINTRUST_DATA>() as u32;
@@ -235,7 +249,7 @@ mod imp {
                     catalog: true,
                 };
                 if status == 0 {
-                    let _ = CryptCATAdminReleaseCatalogContext(cat_admin.0, prev_cat, 0);
+                    let _ = CryptCATAdminReleaseCatalogContext(cat_admin_h, prev_cat, 0);
                     return Some(result);
                 }
                 if fallback.is_none() {
@@ -243,10 +257,10 @@ mod imp {
                 }
             }
             if prev_cat != 0 {
-                let _ = CryptCATAdminReleaseCatalogContext(cat_admin.0, prev_cat, 0);
+                let _ = CryptCATAdminReleaseCatalogContext(cat_admin_h, prev_cat, 0);
             }
             fallback
-        }
+        })
     }
 
     /// Verify embedded or catalog Authenticode strictly against a verified
