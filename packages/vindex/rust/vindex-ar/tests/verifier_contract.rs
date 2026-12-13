@@ -999,3 +999,75 @@ fn f4_f6_f9_receipt_redaction_utf8_truncation_and_byte_bound() {
         );
     }
 }
+
+#[test]
+fn demowin_d3_normalize_final_dos_path_handles_multibyte_utf8_at_byte_8() {
+    use vindex_ar_win32::normalize_final_dos_path;
+
+    // `\\?\C:\` is 7 bytes; a multi-byte UTF-8 character starting at byte 7 spans byte 8.
+    assert_eq!(
+        normalize_final_dos_path(r"\\?\C:\é").as_deref(),
+        Ok(r"C:\é")
+    );
+    assert_eq!(
+        normalize_final_dos_path(r"\\?\C:\工\tool.exe").as_deref(),
+        Ok(r"C:\工\tool.exe")
+    );
+    assert_eq!(
+        normalize_final_dos_path(r"\\?\D:\🦀\app.exe").as_deref(),
+        Ok(r"D:\🦀\app.exe")
+    );
+    assert_eq!(
+        normalize_final_dos_path(r"\\?\UNC\server\share\a.exe"),
+        Err("reparse_target_mismatch")
+    );
+    assert_eq!(
+        normalize_final_dos_path(r"\\?\unc\server\share\a.exe"),
+        Err("reparse_target_mismatch")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn demowin_d1_d2_windows_catalog_and_x500_rdn_authenticode() {
+    for cat_bin in [
+        r"C:\Windows\System32\cmd.exe",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    ] {
+        let info = vindex_ar_win32::verify_authenticode(cat_bin, None);
+        assert_eq!(
+            info.status, "Valid",
+            "catalog-signed OS binary {cat_bin} must verify Valid (got {info:?})"
+        );
+        assert!(
+            info.catalog,
+            "expected catalog=true for OS binary {cat_bin} (got {info:?})"
+        );
+        let rdns: Vec<String> = info
+            .signer_subject
+            .split(',')
+            .map(|p| p.trim().to_ascii_lowercase())
+            .collect();
+        assert!(
+            rdns.iter().any(|r| r == "o=microsoft corporation"),
+            "signer_subject for {cat_bin} must include X.500 RDN 'O=Microsoft Corporation' (got {:?})",
+            info.signer_subject
+        );
+        assert!(
+            info.issuer.contains("O=Microsoft Corporation"),
+            "issuer for {cat_bin} must use X.500 RDN keys (got {:?})",
+            info.issuer
+        );
+    }
+
+    if std::path::Path::new(r"C:\Windows\Sysmon64.exe").exists() {
+        let embedded = vindex_ar_win32::verify_authenticode(r"C:\Windows\Sysmon64.exe", None);
+        assert_eq!(embedded.status, "Valid", "embedded signed Sysmon64: {embedded:?}");
+        assert!(!embedded.catalog, "expected embedded signature (catalog=false): {embedded:?}");
+        assert!(
+            embedded.signer_subject.contains("O=Microsoft Corporation"),
+            "embedded signer_subject must use X.500 RDN keys: {:?}",
+            embedded.signer_subject
+        );
+    }
+}
