@@ -32,7 +32,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use vindex_ar_win32::{
-    AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEntry,
+    AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEnumResult,
     IisHttpSysSnapshot, PersistenceInventorySnapshot, PersistenceScopeKind, ProcessModulesSnapshot,
     ProcessSocket, ProcessTreeSnapshot, TcpOwner,
 };
@@ -79,7 +79,7 @@ pub trait EndpointHost {
     fn enumerate_hunt_processes(
         &self,
         max_procs: usize,
-    ) -> Result<(Vec<HuntProcessEntry>, bool), &'static str> {
+    ) -> Result<HuntProcessEnumResult, &'static str> {
         vindex_ar_win32::enumerate_hunt_processes(max_procs)
     }
     fn collect_hunt_persistence(

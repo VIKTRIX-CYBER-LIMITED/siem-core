@@ -4,7 +4,7 @@
 //! `reg_bounds` so caps, `ERROR_MORE_DATA`, and `ERROR_ACCESS_DENIED` are never dropped.
 
 use crate::reg_bounds::{
-    bounded_enum_subkeys, bounded_enum_values, bounded_query_value, merge_reg_skips,
+    bounded_enum_subkeys, bounded_enum_values, bounded_query_value, merge_reg_skips, push_reg_skip,
     record_reg_open_error, RegQueryStep, RegStep, INITIAL_REG_VALUE_BYTES, MAX_REG_VALUE_BYTES,
 };
 use crate::util::to_wide;
@@ -130,7 +130,13 @@ pub(crate) fn query_reg_string_tracked(
 }
 
 #[allow(unsafe_code)]
-pub(crate) fn query_reg_dword(h: HKEY, name: &str) -> Option<u32> {
+pub(crate) fn query_reg_dword_tracked(
+    h: HKEY,
+    key_label: &str,
+    name: &str,
+    truncated: &mut bool,
+    skipped_scopes: &mut Vec<String>,
+) -> Option<u32> {
     let w = to_wide(name);
     let mut vtype: u32 = 0;
     let mut val: u32 = 0;
@@ -147,7 +153,11 @@ pub(crate) fn query_reg_dword(h: HKEY, name: &str) -> Option<u32> {
     };
     if rc == ERROR_SUCCESS && vtype == REG_DWORD && len == 4 {
         Some(val)
+    } else if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_SUCCESS {
+        None
     } else {
+        *truncated = true;
+        push_reg_skip(skipped_scopes, "registry_unreadable", &format!(r"{key_label}\{name}"));
         None
     }
 }

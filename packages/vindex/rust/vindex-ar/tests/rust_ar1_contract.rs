@@ -32,8 +32,8 @@ use vindex_ar_win32::{
     extract_iis_module_entries, extract_task_xml_action, is_excluded_windows_top_dir,
     is_protected_process_name, map_integrity_rid, map_tcp_state_ocsf, ntohs_u32, order_hunt_roots,
     resolve_process_tree, AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceEntry,
-    HuntPersistenceResult, HuntProcessEntry, HuntRootSpec, LoadedModule, ProcessModulesSnapshot,
-    ProcessSnapshotEntry, ProcessSocket, TcpOwner,
+    HuntPersistenceResult, HuntProcessEntry, HuntProcessEnumResult, HuntRootSpec, LoadedModule,
+    ProcessModulesSnapshot, ProcessSnapshotEntry, ProcessSocket, TcpOwner,
 };
 
 const TENANT_UUID: &str = "00000000-0000-4000-8000-000000000001";
@@ -424,6 +424,7 @@ fn inspect_process_modules_prioritizes_unsigned_hashes_non_ms_only_and_fences_pr
             },
         ],
         total_observed: 3,
+        truncated: false,
     });
 
     let mut nonces = MemoryNonceStore::default();
@@ -759,7 +760,9 @@ impl EndpointHost for FakeHuntHost {
             unavailable_extra_roots: Vec::new(), skipped_scopes: Vec::new(), truncation_reasons: Vec::new(),
         }
     }
-    fn enumerate_hunt_processes(&self, _: usize) -> Result<(Vec<HuntProcessEntry>, bool), &'static str> { Ok((self.procs.clone(), false)) }
+    fn enumerate_hunt_processes(&self, _: usize) -> Result<HuntProcessEnumResult, &'static str> {
+        Ok(HuntProcessEnumResult { entries: self.procs.clone(), ..Default::default() })
+    }
     fn collect_hunt_persistence(&self, _: Instant, _: usize) -> HuntPersistenceResult {
         HuntPersistenceResult {
             entries: self.persistence.clone(), scanned: self.persistence.len(),

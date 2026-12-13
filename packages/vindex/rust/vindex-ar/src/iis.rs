@@ -733,4 +733,68 @@ mod iis_tests {
             assert!(skips.contains(&expected), "missing {expected} in {skips:?}");
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn enricher_hash_failure_marks_posture_truncated() {
+        struct DirHashFailHost {
+            snap: IisHttpSysSnapshot,
+            dir: std::path::PathBuf,
+        }
+        impl EndpointHost for DirHashFailHost {
+            fn open_verified_file(&self, canonical: &str) -> Result<(File, String), &'static str> {
+                // Opening a directory succeeds on Unix, then stream_sha256_bounded read() fails with EISDIR.
+                let f = File::open(&self.dir).map_err(|_| "file_not_found")?;
+                Ok((f, canonical.to_string()))
+            }
+            fn read_zone_identifier(&self, _: &File) -> Option<String> { None }
+            fn verify_authenticode(&self, _: &str, _: Option<&File>) -> AuthenticodeInfo {
+                AuthenticodeInfo { status: "NotSigned", ..Default::default() }
+            }
+            fn lookup_tcp_owner(&self, _: IpAddr) -> Result<Option<TcpOwner>, &'static str> { Err("unused") }
+            fn enumerate_process_modules(&self, _: u32, _: u64) -> Result<ProcessModulesSnapshot, &'static str> { Err("unused") }
+            fn snapshot_process_tree(&self, _: u32, _: u8, _: usize) -> Result<ProcessTreeSnapshot, &'static str> { Err("unused") }
+            fn list_sockets_for_pids(&self, _: &[u32], _: usize) -> Result<(Vec<ProcessSocket>, bool), &'static str> { Err("unused") }
+            fn collect_iis_and_httpsys(&self, _: u8, _: Instant) -> Result<IisHttpSysSnapshot, &'static str> {
+                Ok(self.snap.clone())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("vindex-enrich-fail-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let snap = IisHttpSysSnapshot {
+            iis_installed: true,
+            modules: vec![IisModuleEntry {
+                scope: "global".into(),
+                kind: vindex_ar_win32::IIS_KIND_NATIVE_MODULE.into(),
+                name: "FailHashMod".into(),
+                path_or_type: r"C:\inetpub\wwwroot\bin\fail.dll".into(),
+                site_name: String::new(),
+                binary: None,
+            }],
+            ..Default::default()
+        };
+        let host = DirHashFailHost { snap, dir: dir.clone() };
+        let target = InspectIisTarget { include_signed_modules: false, max_sites: 4 };
+        let verified = VerifiedIntent {
+            action: CompiledAction::InspectIisAndHttpSys(target),
+            target: "include_signed_modules=0,max_sites=4".into(),
+            tenant_uuid: "00000000-0000-4000-8000-000000000001".into(),
+            wazuh_instance_id: "wazuh-dev".into(),
+            enrollment_ref: format!("sha256:{}", "a".repeat(64)),
+            agent_id: "007".into(),
+            execution_id: "33333333-3333-4333-8333-333333333333".into(),
+            nonce: "2".repeat(32),
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+            key_id: "ed25519:0123456789abcdef".into(),
+            intent_sha256: "d".repeat(64),
+        };
+        let out = run_inspect_iis_and_httpsys(&verified, "alert-hash-fail", target, &host, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.ok);
+        let v: Value = serde_json::from_str(&out.receipt_lines[0]).unwrap();
+        assert_eq!(v["status"], "partial", "hash failure must set status=partial: {v}");
+        assert_eq!(v["posture_truncated"], true);
+        assert!(v["skipped_scopes"].as_array().unwrap().iter().any(|s| s == "enricher_cap"));
+    }
 }

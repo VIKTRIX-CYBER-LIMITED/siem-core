@@ -119,8 +119,11 @@ fn inspect_one_module(
             let sha = if is_microsoft_valid(&auth) {
                 None
             } else {
-                let _ = file.seek(SeekFrom::Start(0));
-                match stream_sha256_bounded(&mut file, MAX_MODULE_HASH_BYTES, deadline) {
+                match file
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|_| "hash_failed")
+                    .and_then(|_| stream_sha256_bounded(&mut file, MAX_MODULE_HASH_BYTES, deadline))
+                {
                     Ok(h) => Some(h),
                     Err(_) => {
                         incomplete = true;
@@ -247,7 +250,8 @@ pub fn run_inspect_process_modules(
             .then_with(|| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()))
     });
 
-    let mut truncated = (snap.total_observed as usize) > MAX_MODULES_RETURNED
+    let mut truncated = snap.truncated
+        || (snap.total_observed as usize) > MAX_MODULES_RETURNED
         || raw_modules.len() > MAX_MODULES_RETURNED;
     let mut scanned = Vec::with_capacity(raw_modules.len().min(MAX_MODULES_SCANNED));
     for m in raw_modules.iter().take(MAX_MODULES_SCANNED) {

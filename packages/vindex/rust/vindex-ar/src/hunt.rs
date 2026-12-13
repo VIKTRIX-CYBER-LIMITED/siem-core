@@ -190,16 +190,36 @@ fn scan_processes_phase(
         acc.mark_deadline();
         return;
     }
-    let (procs, proc_trunc) = match host.enumerate_hunt_processes(limits.max_processes) {
+    let proc_res = match host.enumerate_hunt_processes(limits.max_processes) {
         Ok(res) => res,
         Err(_) => {
             acc.mark_truncated("process_enum_failed");
             return;
         }
     };
-    if proc_trunc {
-        acc.mark_truncated("process_cap");
+    if proc_res.truncated {
+        if proc_res.truncation_reasons.is_empty() {
+            acc.mark_truncated("process_cap");
+        } else {
+            for r in &proc_res.truncation_reasons {
+                acc.mark_truncated(r);
+            }
+        }
     }
+    for scope in &proc_res.skipped_scopes {
+        let reason = scope
+            .split_once(':')
+            .map(|(r, _)| match r {
+                "process_cmdline_cap" => "process_cmdline_cap",
+                "process_status_cap" => "process_status_cap",
+                "process_unreadable" => "process_unreadable",
+                "process_cap" => "process_cap",
+                _ => "process_cap",
+            })
+            .unwrap_or("process_cap");
+        acc.record_skip(reason, scope);
+    }
+    let procs = proc_res.entries;
     acc.scanned_processes = procs.len();
 
     let by_pid: HashMap<u32, String> = procs
@@ -895,7 +915,8 @@ mod r_hunt1_engine_tests {
     use std::fs::{self, File};
     use vindex_ar_win32::{
         AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceEntry, HuntPersistenceResult,
-        HuntProcessEntry, ProcessModulesSnapshot, ProcessSocket, ProcessTreeSnapshot, TcpOwner,
+        HuntProcessEnumResult, ProcessModulesSnapshot, ProcessSocket, ProcessTreeSnapshot,
+        TcpOwner,
     };
 
     struct TestHost {
@@ -915,7 +936,7 @@ mod r_hunt1_engine_tests {
         fn list_sockets_for_pids(&self, _: &[u32], _: usize) -> Result<(Vec<ProcessSocket>, bool), &'static str> { Err("unused") }
         fn hunt_limits(&self) -> HuntLimits { self.limits.clone() }
         fn discover_hunt_roots(&self, _: &[String], _: usize) -> HuntDiscoveryResult { self.disc.clone() }
-        fn enumerate_hunt_processes(&self, _: usize) -> Result<(Vec<HuntProcessEntry>, bool), &'static str> { Ok((vec![], false)) }
+        fn enumerate_hunt_processes(&self, _: usize) -> Result<HuntProcessEnumResult, &'static str> { Ok(HuntProcessEnumResult::default()) }
         fn collect_hunt_persistence(&self, _: Instant, _: usize) -> HuntPersistenceResult { self.pers.clone() }
         fn open_hunt_file(&self, path: &Path) -> Result<File, &'static str> {
             if let Some(lock) = &self.locked_name {

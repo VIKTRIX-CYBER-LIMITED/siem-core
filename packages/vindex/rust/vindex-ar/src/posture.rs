@@ -276,8 +276,18 @@ impl<'a> BinaryEnricher<'a> {
                 let sha256 = if skip_hash {
                     None
                 } else {
-                    let _ = file.seek(SeekFrom::Start(0));
-                    stream_sha256_bounded(&mut file, MAX_POSTURE_HASH_BYTES, self.deadline).ok()
+                    match file
+                        .seek(SeekFrom::Start(0))
+                        .map_err(|_| "hash_failed")
+                        .and_then(|_| {
+                            stream_sha256_bounded(&mut file, MAX_POSTURE_HASH_BYTES, self.deadline)
+                        }) {
+                        Ok(h) => Some(h),
+                        Err(_) => {
+                            self.truncated = true;
+                            None
+                        }
+                    }
                 };
                 BinaryIdentityReceipt {
                     path: sanitize_field(&final_path, 384),

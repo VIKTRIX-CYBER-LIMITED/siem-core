@@ -82,6 +82,14 @@ pub struct HuntProcessEntry {
     pub cmd_line: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HuntProcessEnumResult {
+    pub entries: Vec<HuntProcessEntry>,
+    pub truncated: bool,
+    pub skipped_scopes: Vec<String>,
+    pub truncation_reasons: Vec<&'static str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HuntPersistenceEntry {
     pub subtype: &'static str,
@@ -394,9 +402,21 @@ pub fn discover_linux_hunt_roots_in(
                         continue;
                     };
                     let p = e.path();
-                    if let Ok(meta) = fs::symlink_metadata(&p) {
-                        if meta.is_dir() && !meta.file_type().is_symlink() {
-                            tier2_pairs.push((p, mtime_secs(&meta)));
+                    match fs::symlink_metadata(&p) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            mark_reason("reparse_skipped");
+                            if skipped_scopes.len() < 32 {
+                                skipped_scopes.push(format!("reparse_skipped:{}", p.display()));
+                            }
+                        }
+                        Ok(meta) if meta.is_dir() => tier2_pairs.push((p, mtime_secs(&meta))),
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            mark_reason("root_unreadable");
+                            if skipped_scopes.len() < 32 {
+                                skipped_scopes.push(format!("root_unreadable:{}", p.display()));
+                            }
                         }
                     }
                 }
@@ -446,9 +466,17 @@ pub fn discover_linux_hunt_roots_in(
                     continue;
                 }
                 let p = e.path();
-                if let Ok(meta) = fs::symlink_metadata(&p) {
-                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                match fs::symlink_metadata(&p) {
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
                         tier3.push((p, mtime_secs(&meta)));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        mark_reason("root_unreadable");
+                        if skipped_scopes.len() < 32 {
+                            skipped_scopes.push(format!("root_unreadable:{}", p.display()));
+                        }
                     }
                 }
             }
@@ -484,12 +512,21 @@ pub fn discover_linux_hunt_roots_in(
 pub const MAX_PERSIST_FILE_BYTES: u64 = 256 * 1024;
 /// Total in-memory persistence payload cap across all entries (8 MiB; N7).
 pub const MAX_PERSIST_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+/// Per-process `/proc/<pid>/cmdline` read bound (32 KiB; RR2-1 raises past 2 KiB and
+/// surfaces `process_cmdline_cap` whenever exceeded so `clean=true` is never false).
+pub const MAX_PROC_CMDLINE_BYTES: u64 = 32 * 1024;
+/// Per-process `/proc/<pid>/status` read bound (16 KiB; surfaces `process_status_cap`).
+pub const MAX_PROC_STATUS_BYTES: u64 = 16 * 1024;
+
+fn is_not_found_or_esrch(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || (cfg!(unix) && e.raw_os_error() == Some(3))
+}
 
 fn read_small_text_no_symlink(path: &Path, max_bytes: u64) -> Result<(String, bool), &'static str> {
     use std::io::Read;
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("not_found"),
+        Err(e) if is_not_found_or_esrch(&e) => return Err("not_found"),
         Err(_) => return Err("persist_unreadable"),
     };
     if meta.file_type().is_symlink() {
@@ -498,11 +535,23 @@ fn read_small_text_no_symlink(path: &Path, max_bytes: u64) -> Result<(String, bo
     if !meta.is_file() {
         return Err("not_a_file");
     }
-    let file = fs::File::open(path).map_err(|_| "persist_unreadable")?;
+    let file = fs::File::open(path).map_err(|e| {
+        if is_not_found_or_esrch(&e) {
+            "not_found"
+        } else {
+            "persist_unreadable"
+        }
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let fmeta = file.metadata().map_err(|_| "persist_unreadable")?;
+        let fmeta = file.metadata().map_err(|e| {
+            if is_not_found_or_esrch(&e) {
+                "not_found"
+            } else {
+                "persist_unreadable"
+            }
+        })?;
         if !fmeta.is_file() || fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
             return Err("reparse_skipped");
         }
@@ -510,7 +559,13 @@ fn read_small_text_no_symlink(path: &Path, max_bytes: u64) -> Result<(String, bo
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|_| "persist_unreadable")?;
+        .map_err(|e| {
+            if is_not_found_or_esrch(&e) {
+                "not_found"
+            } else {
+                "persist_unreadable"
+            }
+        })?;
     let truncated = (buf.len() as u64) > max_bytes;
     if truncated {
         buf.truncate(max_bytes as usize);
@@ -818,11 +873,131 @@ pub fn collect_linux_persistence_in(
     }
 }
 
+/// Enumerate Linux processes under `proc_root` (`/proc` in production, fixture dir in tests).
+/// Carries every cmdline/status truncation bit and read/readlink error into the result so
+/// capped or unreadable processes NEVER allow a hunt to report `clean=true` (RR2-1).
+pub fn enumerate_linux_processes_in(
+    proc_root: &Path,
+    max_procs: usize,
+) -> Result<HuntProcessEnumResult, &'static str> {
+    let entries = fs::read_dir(proc_root).map_err(|_| "proc_read_failed")?;
+    let mut res = HuntProcessEnumResult::default();
+    let mut record_issue = |reason: &'static str, scope: String| {
+        res.truncated = true;
+        if !res.truncation_reasons.contains(&reason) {
+            res.truncation_reasons.push(reason);
+        }
+        let formatted = format!("{reason}:{scope}");
+        if res.skipped_scopes.contains(&formatted) {
+            return;
+        }
+        if res.skipped_scopes.len() < 32 {
+            res.skipped_scopes.push(formatted);
+        } else if !res.skipped_scopes.iter().any(|s| s.starts_with(reason)) {
+            res.skipped_scopes.pop();
+            res.skipped_scopes.push(formatted);
+        }
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            record_issue("process_unreadable", proc_root.display().to_string());
+            continue;
+        };
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let Ok(pid) = fname.parse::<u32>() else {
+            continue;
+        };
+        if res.entries.len() >= max_procs {
+            record_issue("process_cap", format!("pid={pid}"));
+            break;
+        }
+        let pdir = entry.path();
+        let cmd_res = read_small_text_no_symlink(&pdir.join("cmdline"), MAX_PROC_CMDLINE_BYTES);
+        let status_res = read_small_text_no_symlink(&pdir.join("status"), MAX_PROC_STATUS_BYTES);
+        if matches!(cmd_res, Err("not_found")) && matches!(status_res, Err("not_found")) {
+            continue;
+        }
+        let mut cmd_failed = false;
+        let mut cmd_truncated = false;
+        let cmd = match cmd_res {
+            Ok((s, trunc)) => {
+                if trunc {
+                    cmd_truncated = true;
+                    record_issue("process_cmdline_cap", format!("pid={pid}"));
+                }
+                s.replace('\0', " ").trim().to_string()
+            }
+            Err(_) => {
+                cmd_failed = true;
+                record_issue("process_unreadable", format!("pid={pid}/cmdline"));
+                String::new()
+            }
+        };
+        let status = match status_res {
+            Ok((s, trunc)) => {
+                if trunc {
+                    record_issue("process_status_cap", format!("pid={pid}"));
+                }
+                s
+            }
+            Err(_) => {
+                record_issue("process_unreadable", format!("pid={pid}/status"));
+                String::new()
+            }
+        };
+        let mut comm = String::new();
+        let mut ppid = 0u32;
+        let mut has_vmsize = false;
+        let mut is_kthread_flag = false;
+        let mut is_zombie = false;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Name:") {
+                comm = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("PPid:") {
+                ppid = rest.trim().parse::<u32>().unwrap_or(0);
+            } else if line.starts_with("VmSize:") {
+                has_vmsize = true;
+            } else if let Some(rest) = line.strip_prefix("Kthread:") {
+                is_kthread_flag = rest.trim() == "1";
+            } else if let Some(rest) = line.strip_prefix("State:") {
+                is_zombie = rest.trim().starts_with('Z');
+            }
+        }
+        let is_kernel_or_zombie = is_zombie
+            || is_kthread_flag
+            || (cmd.is_empty()
+                && !cmd_truncated
+                && !cmd_failed
+                && !status.is_empty()
+                && !has_vmsize);
+        let exe = if is_kernel_or_zombie {
+            String::new()
+        } else {
+            match fs::read_link(pdir.join("exe")) {
+                Ok(p) => p.to_string_lossy().into_owned(),
+                Err(e) if is_not_found_or_esrch(&e) && !pdir.exists() => String::new(),
+                Err(_) => {
+                    record_issue("process_unreadable", format!("pid={pid}/exe"));
+                    String::new()
+                }
+            }
+        };
+        res.entries.push(HuntProcessEntry {
+            pid,
+            ppid,
+            exe_name: comm,
+            image_path: exe,
+            cmd_line: cmd,
+        });
+    }
+    Ok(res)
+}
+
 #[cfg(not(windows))]
 mod imp {
     use super::{
-        collect_linux_persistence_in, discover_linux_hunt_roots_in, read_small_text_no_symlink,
-        HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEntry,
+        collect_linux_persistence_in, discover_linux_hunt_roots_in, enumerate_linux_processes_in,
+        HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEnumResult,
     };
     use std::fs::{self, File};
     use std::os::unix::fs::MetadataExt;
@@ -835,55 +1010,8 @@ mod imp {
 
     pub fn enumerate_hunt_processes(
         max_procs: usize,
-    ) -> Result<(Vec<HuntProcessEntry>, bool), &'static str> {
-        let mut out = Vec::new();
-        let mut truncated = false;
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return Err("proc_read_failed");
-        };
-        for entry_res in entries {
-            let Ok(entry) = entry_res else {
-                truncated = true;
-                continue;
-            };
-            let fname = entry.file_name().to_string_lossy().into_owned();
-            let Ok(pid) = fname.parse::<u32>() else {
-                continue;
-            };
-            if out.len() >= max_procs {
-                truncated = true;
-                break;
-            }
-            let pdir = entry.path();
-            let exe = fs::read_link(pdir.join("exe"))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let cmd = read_small_text_no_symlink(&pdir.join("cmdline"), 2_048)
-                .ok()
-                .map(|(s, _)| s.replace('\0', " ").trim().to_string())
-                .unwrap_or_default();
-            let status = read_small_text_no_symlink(&pdir.join("status"), 2_048)
-                .map(|(s, _)| s)
-                .unwrap_or_default();
-            let mut comm = String::new();
-            let mut ppid = 0u32;
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("Name:") {
-                    comm = rest.trim().to_string();
-                } else if let Some(rest) = line.strip_prefix("PPid:") {
-                    ppid = rest.trim().parse::<u32>().unwrap_or(0);
-                }
-            }
-            out.push(HuntProcessEntry {
-                pid,
-                ppid,
-                exe_name: comm,
-                image_path: exe,
-                cmd_line: cmd,
-            });
-        }
-        Ok((out, truncated))
+    ) -> Result<HuntProcessEnumResult, &'static str> {
+        enumerate_linux_processes_in(Path::new("/proc"), max_procs)
     }
 
     pub fn collect_hunt_persistence(
@@ -987,6 +1115,81 @@ mod r_hunt1_os_tests {
         assert!(!ssh_entries.is_empty());
         assert!(ssh_entries.iter().all(|e| !e.detail.contains("AAAAC3NzaC1lZDI1NTE5")));
         assert!(ssh_entries.iter().any(|e| e.detail.contains("@lab")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rr2_1_linux_proc_cmdline_status_and_exe_caps_and_errors() {
+        let base = std::env::temp_dir().join(format!("vindex-rr2-1-proc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1) Clean user proc (with 2.6 KiB argv + marker) + kernel thread (no exe link) -> NOT truncated!
+        let p_clean = base.join("clean");
+        fs::create_dir_all(p_clean.join("100")).unwrap();
+        let mut cmd_2k6 = b"/bin/sh\0".to_vec();
+        cmd_2k6.extend(std::iter::repeat_n(b'A', 2_600));
+        cmd_2k6.extend_from_slice(b"\0RR2_1_MARKER\0");
+        fs::write(p_clean.join("100/cmdline"), &cmd_2k6).unwrap();
+        fs::write(p_clean.join("100/status"), "Name:\tsh\nPPid:\t1\nVmSize:\t4096 kB\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/bin/sh", p_clean.join("100/exe")).unwrap();
+        fs::create_dir_all(p_clean.join("2")).unwrap();
+        fs::write(p_clean.join("2/cmdline"), b"").unwrap();
+        fs::write(p_clean.join("2/status"), "Name:\tkthreadd\nPPid:\t0\nKthread:\t1\n").unwrap();
+
+        let r_clean = enumerate_linux_processes_in(&p_clean, 64).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(!r_clean.truncated, "clean proc + kthread must not truncate: {r_clean:?}");
+            assert!(r_clean.truncation_reasons.is_empty());
+        }
+        let e100 = r_clean.entries.iter().find(|e| e.pid == 100).unwrap();
+        assert!(e100.cmd_line.contains("RR2_1_MARKER"), "2.6 KiB marker must survive");
+
+        // 2) >32 KiB cmdline -> truncated + process_cmdline_cap.
+        let p_cmdcap = base.join("cmdcap");
+        fs::create_dir_all(p_cmdcap.join("200")).unwrap();
+        let over_cmd = vec![b'B'; MAX_PROC_CMDLINE_BYTES as usize + 64];
+        fs::write(p_cmdcap.join("200/cmdline"), &over_cmd).unwrap();
+        fs::write(p_cmdcap.join("200/status"), "Name:\tbig\nPPid:\t1\nVmSize:\t4096 kB\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/bin/sh", p_cmdcap.join("200/exe")).unwrap();
+        let r_cmdcap = enumerate_linux_processes_in(&p_cmdcap, 64).unwrap();
+        assert!(r_cmdcap.truncated);
+        assert!(r_cmdcap.truncation_reasons.contains(&"process_cmdline_cap"));
+        assert!(r_cmdcap.skipped_scopes.iter().any(|s| s == "process_cmdline_cap:pid=200"));
+
+        // 3) >16 KiB status -> truncated + process_status_cap; missing exe on live user proc -> process_unreadable.
+        let p_stcap = base.join("stcap");
+        fs::create_dir_all(p_stcap.join("300")).unwrap();
+        fs::write(p_stcap.join("300/cmdline"), b"/bin/sh\0").unwrap();
+        let mut over_st = String::from("Name:\tbigst\nPPid:\t1\nVmSize:\t4096 kB\n");
+        over_st.push_str(&"X".repeat(MAX_PROC_STATUS_BYTES as usize + 64));
+        fs::write(p_stcap.join("300/status"), &over_st).unwrap();
+        let r_stcap = enumerate_linux_processes_in(&p_stcap, 64).unwrap();
+        assert!(r_stcap.truncated);
+        assert!(r_stcap.truncation_reasons.contains(&"process_status_cap"));
+        assert!(r_stcap.truncation_reasons.contains(&"process_unreadable"));
+        assert!(r_stcap.skipped_scopes.iter().any(|s| s == "process_unreadable:pid=300/exe"));
+
+        // 4) Unreadable cmdline (chmod 000) -> truncated + process_unreadable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p_unr = base.join("unr");
+            fs::create_dir_all(p_unr.join("400")).unwrap();
+            let cpath = p_unr.join("400/cmdline");
+            fs::write(&cpath, b"/bin/sh\0").unwrap();
+            fs::write(p_unr.join("400/status"), "Name:\tlocked\nPPid:\t1\nVmSize:\t4096 kB\n").unwrap();
+            std::os::unix::fs::symlink("/bin/sh", p_unr.join("400/exe")).unwrap();
+            fs::set_permissions(&cpath, fs::Permissions::from_mode(0o000)).unwrap();
+            let r_unr = enumerate_linux_processes_in(&p_unr, 64).unwrap();
+            fs::set_permissions(&cpath, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(r_unr.truncated);
+            assert!(r_unr.truncation_reasons.contains(&"process_unreadable"));
+            assert!(r_unr.skipped_scopes.iter().any(|s| s == "process_unreadable:pid=400/cmdline"));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

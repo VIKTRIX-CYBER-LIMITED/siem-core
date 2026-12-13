@@ -28,6 +28,7 @@ pub struct ProcessModulesSnapshot {
     pub image_path: String,
     pub modules: Vec<LoadedModule>,
     pub total_observed: u32,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,8 +256,16 @@ mod imp {
     const MAX_ENUM_MODULES: usize = 512;
     const MAX_SNAPSHOT_PROCS: usize = 4_096;
     const MAX_ENRICH_CANDIDATES: usize = 128;
-    const MAX_CMDLINE_BUF_BYTES: usize = 32_768;
+    // Full Win32 CreateProcessW 32,767 UTF-16 char limit (65,534 B) + UNICODE_STRING header.
+    const MAX_CMDLINE_BUF_BYTES: usize = 65_536 + 256;
     const MAX_TOKEN_BUF_BYTES: usize = 4_096;
+
+    pub(crate) struct ProcessDetailOutcome {
+        pub(crate) image_path: String,
+        pub(crate) cmd_line: String,
+        pub(crate) cmdline_capped: bool,
+        pub(crate) unreadable: bool,
+    }
 
     fn filetime_to_u64(ft: FILETIME) -> u64 {
         ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
@@ -322,8 +331,10 @@ mod imp {
         }
     }
 
+    /// Returns `(cmd_line, cmdline_capped, read_failed)` so oversized or unreadable
+    /// command lines NEVER silently masquerade as empty (RR2-1 Windows parity).
     #[allow(unsafe_code)]
-    fn query_cmdline_from_handle(proc_hdl: HANDLE) -> String {
+    fn query_cmdline_from_handle(proc_hdl: HANDLE) -> (String, bool, bool) {
         unsafe {
             let mut needed: u32 = 0;
             let _ = NtQueryInformationProcess(
@@ -333,10 +344,11 @@ mod imp {
                 0,
                 &mut needed,
             );
-            let alloc_bytes = (needed as usize).clamp(size_of::<UNICODE_STRING>(), MAX_CMDLINE_BUF_BYTES);
             if needed as usize > MAX_CMDLINE_BUF_BYTES {
-                return String::new();
+                return (String::new(), true, false);
             }
+            let alloc_bytes =
+                (needed as usize).clamp(size_of::<UNICODE_STRING>(), MAX_CMDLINE_BUF_BYTES);
             let words = alloc_bytes.div_ceil(size_of::<usize>());
             let mut buf = vec![0usize; words];
             let mut ret_len: u32 = 0;
@@ -348,20 +360,20 @@ mod imp {
                 &mut ret_len,
             );
             if status < 0 || (ret_len as usize) < size_of::<UNICODE_STRING>() {
-                return String::new();
+                return (String::new(), false, true);
             }
             let us = &*(buf.as_ptr().cast::<UNICODE_STRING>());
             if us.Buffer.is_null() || us.Length == 0 {
-                return String::new();
+                return (String::new(), false, false);
             }
             let byte_start = (us.Buffer as usize).saturating_sub(buf.as_ptr() as usize);
             let byte_len = us.Length as usize;
             let total_bytes = words * size_of::<usize>();
             if byte_start + byte_len > total_bytes || !byte_len.is_multiple_of(2) {
-                return String::new();
+                return (String::new(), false, true);
             }
             let chars = std::slice::from_raw_parts(us.Buffer, byte_len / 2);
-            String::from_utf16_lossy(chars)
+            (String::from_utf16_lossy(chars), false, false)
         }
     }
 
@@ -508,6 +520,7 @@ mod imp {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut modules = Vec::with_capacity(count);
         let mut path_buf = vec![0u16; (MAX_PATH * 4) as usize];
+        let mut truncated = total_slots > hmods.len();
         for &hmod in &hmods[..count] {
             if hmod.is_null() {
                 continue;
@@ -515,7 +528,8 @@ mod imp {
             let len = unsafe {
                 GetModuleFileNameExW(vm.0, hmod, path_buf.as_mut_ptr(), path_buf.len() as u32)
             } as usize;
-            if len == 0 || len > path_buf.len() {
+            if len == 0 || len >= path_buf.len() {
+                truncated = true;
                 continue;
             }
             let raw = String::from_utf16_lossy(&path_buf[..len]);
@@ -535,6 +549,7 @@ mod imp {
             image_path,
             modules,
             total_observed: total_slots as u32,
+            truncated,
         })
     }
 
@@ -576,22 +591,45 @@ mod imp {
     }
 
     #[allow(unsafe_code)]
-    pub(crate) fn query_image_and_cmdline_safe(pid: u32, exe_name: &str) -> (String, String) {
+    pub(crate) fn query_image_and_cmdline_safe(pid: u32, exe_name: &str) -> ProcessDetailOutcome {
         if pid == 0 || pid == 4 || is_protected_process_name(exe_name) {
-            return (String::new(), String::new());
+            return ProcessDetailOutcome {
+                image_path: String::new(),
+                cmd_line: String::new(),
+                cmdline_capped: false,
+                unreadable: false,
+            };
         }
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
         if h.is_null() {
-            return (String::new(), String::new());
+            let err = unsafe { GetLastError() };
+            return ProcessDetailOutcome {
+                image_path: String::new(),
+                cmd_line: String::new(),
+                cmdline_capped: false,
+                unreadable: err != ERROR_INVALID_PARAMETER,
+            };
         }
         let owned = OwnedWinHandle(h);
-        let img = query_image_from_handle(owned.0).unwrap_or_default();
-        let cmd = query_cmdline_from_handle(owned.0);
-        (img, cmd)
+        let (image_path, img_failed) = match query_image_from_handle(owned.0) {
+            Some(p) => (p, false),
+            None => (String::new(), true),
+        };
+        let (cmd_line, cmdline_capped, cmd_failed) = query_cmdline_from_handle(owned.0);
+        ProcessDetailOutcome {
+            image_path,
+            cmd_line,
+            cmdline_capped,
+            unreadable: img_failed || cmd_failed,
+        }
     }
 
     #[allow(unsafe_code)]
-    fn enrich_process_entry(pid: u32, ppid: u32, exe_name: String) -> ProcessSnapshotEntry {
+    fn enrich_process_entry(
+        pid: u32,
+        ppid: u32,
+        exe_name: String,
+    ) -> (ProcessSnapshotEntry, bool) {
         let mut entry = ProcessSnapshotEntry {
             pid,
             ppid,
@@ -605,23 +643,31 @@ mod imp {
         };
         // Never open a handle to protected kernel/credential processes even with limited access.
         if pid == 0 || pid == 4 || is_protected_process_name(&exe_name) {
-            return entry;
+            return (entry, false);
         }
         let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
         if h.is_null() {
-            return entry;
+            let err = unsafe { GetLastError() };
+            return (entry, err != ERROR_INVALID_PARAMETER);
         }
         let owned = OwnedWinHandle(h);
+        let mut incomplete = false;
         if let Some(img) = query_image_from_handle(owned.0) {
             entry.image_path = img;
+        } else {
+            incomplete = true;
         }
         entry.create_time_100ns = query_create_time_from_handle(owned.0);
-        entry.cmd_line = query_cmdline_from_handle(owned.0);
+        let (cmd, capped, failed) = query_cmdline_from_handle(owned.0);
+        if capped || failed {
+            incomplete = true;
+        }
+        entry.cmd_line = cmd;
         let (sid, integ, integ_id) = query_token_sid_and_integrity(owned.0);
         entry.user_sid = sid;
         entry.integrity = integ;
         entry.integrity_id = integ_id;
-        entry
+        (entry, incomplete)
     }
 
     pub fn snapshot_process_tree(
@@ -680,13 +726,17 @@ mod imp {
             }
         }
 
-        let enriched: Vec<ProcessSnapshotEntry> = candidates
-            .into_iter()
-            .filter_map(|pid| {
-                let (ppid, exe) = by_pid.get(&pid)?;
-                Some(enrich_process_entry(pid, *ppid, exe.clone()))
-            })
-            .collect();
+        let mut enriched: Vec<ProcessSnapshotEntry> = Vec::with_capacity(candidates.len());
+        for pid in candidates {
+            let Some((ppid, exe)) = by_pid.get(&pid) else {
+                continue;
+            };
+            let (entry, incomplete) = enrich_process_entry(pid, *ppid, exe.clone());
+            if incomplete {
+                snap_truncated = true;
+            }
+            enriched.push(entry);
+        }
 
         let mut tree = resolve_process_tree(&enriched, target_pid, max_depth, max_procs)?;
         tree.truncated |= snap_truncated;

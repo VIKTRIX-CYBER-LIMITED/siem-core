@@ -1096,3 +1096,85 @@ fn demowin_d1_d2_windows_catalog_and_x500_rdn_authenticode() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn rr2_1_live_proc_argv_past_2kib_matched_and_past_32kib_never_clean() {
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+    use vindex_ar::envelope::{CompiledAction, VerifiedIntent};
+    use vindex_ar::hunt::{run_hunt_ioc, HuntLimits};
+    use vindex_ar::target::HuntQuery;
+    use vindex_ar::EndpointHost;
+    use vindex_ar_win32::{
+        AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEnumResult,
+        ProcessModulesSnapshot, ProcessSocket, ProcessTreeSnapshot, TcpOwner,
+        MAX_PROC_CMDLINE_BYTES,
+    };
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct ProcOnlyRealHost;
+    impl EndpointHost for ProcOnlyRealHost {
+        fn open_verified_file(&self, _: &str) -> Result<(std::fs::File, String), &'static str> { Err("unused") }
+        fn read_zone_identifier(&self, _: &std::fs::File) -> Option<String> { None }
+        fn verify_authenticode(&self, _: &str, _: Option<&std::fs::File>) -> AuthenticodeInfo { AuthenticodeInfo::default() }
+        fn lookup_tcp_owner(&self, _: std::net::IpAddr) -> Result<Option<TcpOwner>, &'static str> { Err("unused") }
+        fn enumerate_process_modules(&self, _: u32, _: u64) -> Result<ProcessModulesSnapshot, &'static str> { Err("unused") }
+        fn snapshot_process_tree(&self, _: u32, _: u8, _: usize) -> Result<ProcessTreeSnapshot, &'static str> { Err("unused") }
+        fn list_sockets_for_pids(&self, _: &[u32], _: usize) -> Result<(Vec<ProcessSocket>, bool), &'static str> { Err("unused") }
+        fn hunt_limits(&self) -> HuntLimits { HuntLimits { max_processes: 4_096, ..Default::default() } }
+        fn discover_hunt_roots(&self, _: &[String], _: usize) -> HuntDiscoveryResult { HuntDiscoveryResult::default() }
+        fn enumerate_hunt_processes(&self, max_procs: usize) -> Result<HuntProcessEnumResult, &'static str> {
+            vindex_ar_win32::enumerate_hunt_processes(max_procs)
+        }
+        fn collect_hunt_persistence(&self, _: Instant, _: usize) -> HuntPersistenceResult { HuntPersistenceResult::default() }
+    }
+
+    let run_name_hunt = |needle: &str| -> serde_json::Value {
+        let q = HuntQuery {
+            sha256: None, name: Some(needle.to_string()), persist: None, parent: None, extra_roots: vec![],
+        };
+        let intent = VerifiedIntent {
+            action: CompiledAction::HuntIoc(q.clone()),
+            target: format!("sha256=-,name={needle},persist=-,parent=-"),
+            tenant_uuid: "00000000-0000-4000-8000-000000000001".into(),
+            wazuh_instance_id: "wazuh-primary".into(),
+            enrollment_ref: format!("sha256:{}", "a".repeat(64)),
+            agent_id: "007".into(),
+            execution_id: "11111111-2222-4333-8444-555555555555".into(),
+            nonce: "0".repeat(32),
+            issued_at: 1_765_600_000,
+            expires_at: 1_765_600_120,
+            key_id: "ed25519:0123456789abcdef".into(),
+            intent_sha256: "b".repeat(64),
+        };
+        serde_json::from_str(&run_hunt_ioc(&intent, "a-rr2", &q, &ProcOnlyRealHost, None).receipt_lines[0]).unwrap()
+    };
+
+    // 1) Fail-before reproducer: marker after 2.6 KiB of argv MUST now be found (never clean=true).
+    let marker = format!("RR2_1_LIVE_MARKER_{}", std::process::id());
+    let child1 = ChildGuard(Command::new("/bin/sh").args(["-c", "sleep 15", "rr2_probe", &"A".repeat(2_600), &marker]).spawn().expect("spawn 2.6k probe"));
+    let pid1 = child1.0.id();
+    std::thread::sleep(Duration::from_millis(80));
+    let v1 = run_name_hunt(&marker);
+    drop(child1);
+    assert!(v1["hit_count"].as_u64().unwrap() >= 1 && v1["clean"] == false, "marker after 2.6 KiB argv must match: {v1}");
+    assert!(v1["hits"].as_array().unwrap().iter().any(|h| h["location"] == format!("pid={pid1}")), "expected hit for pid={pid1}: {v1}");
+
+    // 2) >32 KiB argv without marker MUST surface process_cmdline_cap -> status=partial, clean=false.
+    let child2 = ChildGuard(Command::new("/bin/sh").args(["-c", "sleep 15", "rr2_cap", &"B".repeat(MAX_PROC_CMDLINE_BYTES as usize + 128)]).spawn().expect("spawn >32k probe"));
+    let pid2 = child2.0.id();
+    std::thread::sleep(Duration::from_millis(80));
+    let v2 = run_name_hunt(&format!("RR2_1_ABSENT_{}", std::process::id()));
+    drop(child2);
+    assert_eq!((&v2["clean"], &v2["status"], &v2["scan_truncated"]), (&serde_json::json!(false), &serde_json::json!("partial"), &serde_json::json!(true)));
+    assert!(v2["truncation_reasons"].as_array().unwrap().iter().any(|r| r == "process_cmdline_cap"), "expected process_cmdline_cap: {v2}");
+    assert!(v2["skipped_scopes"].as_array().unwrap().iter().any(|s| s == &format!("process_cmdline_cap:pid={pid2}")), "expected pid={pid2} scope: {v2}");
+}

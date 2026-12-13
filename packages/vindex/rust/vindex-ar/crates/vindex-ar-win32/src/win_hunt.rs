@@ -2,9 +2,11 @@ use crate::file_walk::open_verified_disk_file;
 use crate::hunt_os::{
     decode_xml_bytes, extract_iis_module_entries_checked, extract_task_xml_action,
     is_excluded_windows_top_dir, mtime_secs, order_hunt_roots, HuntDiscoveryResult,
-    HuntPersistenceEntry, HuntPersistenceResult, HuntProcessEntry, MAX_PERSIST_TOTAL_BYTES,
+    HuntPersistenceEntry, HuntPersistenceResult, HuntProcessEntry, HuntProcessEnumResult,
+    MAX_PERSIST_TOTAL_BYTES,
 };
 use crate::process::{collect_toolhelp_entries, query_image_and_cmdline_safe};
+use crate::reg_bounds::push_reg_skip;
 use crate::util::to_wide;
 use crate::win_reg::{
     enum_string_values_tracked, enum_subkeys_tracked, open_reg_key_tracked,
@@ -283,21 +285,42 @@ pub fn discover_hunt_roots(extra_roots: &[String], max_roots: usize) -> HuntDisc
 
 pub fn enumerate_hunt_processes(
     max_procs: usize,
-) -> Result<(Vec<HuntProcessEntry>, bool), &'static str> {
+) -> Result<HuntProcessEnumResult, &'static str> {
     let (rows, toolhelp_trunc) = collect_toolhelp_entries()?;
-    let truncated = toolhelp_trunc || rows.len() > max_procs;
-    let mut out = Vec::with_capacity(rows.len().min(max_procs));
+    let mut res = HuntProcessEnumResult {
+        entries: Vec::with_capacity(rows.len().min(max_procs)),
+        ..Default::default()
+    };
+    if toolhelp_trunc || rows.len() > max_procs {
+        res.truncated = true;
+        res.truncation_reasons.push("process_cap");
+        push_reg_skip(&mut res.skipped_scopes, "process_cap", "toolhelp");
+    }
     for (pid, ppid, exe_name) in rows.into_iter().take(max_procs) {
-        let (image_path, cmd_line) = query_image_and_cmdline_safe(pid, &exe_name);
-        out.push(HuntProcessEntry {
+        let detail = query_image_and_cmdline_safe(pid, &exe_name);
+        if detail.cmdline_capped {
+            res.truncated = true;
+            if !res.truncation_reasons.contains(&"process_cmdline_cap") {
+                res.truncation_reasons.push("process_cmdline_cap");
+            }
+            push_reg_skip(&mut res.skipped_scopes, "process_cmdline_cap", &format!("pid={pid}"));
+        }
+        if detail.unreadable {
+            res.truncated = true;
+            if !res.truncation_reasons.contains(&"process_unreadable") {
+                res.truncation_reasons.push("process_unreadable");
+            }
+            push_reg_skip(&mut res.skipped_scopes, "process_unreadable", &format!("pid={pid}"));
+        }
+        res.entries.push(HuntProcessEntry {
             pid,
             ppid,
             exe_name,
-            image_path,
-            cmd_line,
+            image_path: detail.image_path,
+            cmd_line: detail.cmd_line,
         });
     }
-    Ok((out, truncated))
+    Ok(res)
 }
 
 #[allow(clippy::too_many_arguments)]

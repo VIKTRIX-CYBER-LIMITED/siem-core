@@ -18,7 +18,7 @@ use crate::reg_bounds::push_reg_skip;
 use crate::win_hunt::{is_reparse_metadata, windows_system_drive, windows_system_root};
 use crate::win_reg::{
     enum_binary_values_tracked, enum_string_values_tracked, enum_subkeys_tracked, open_reg_key_rc,
-    open_reg_key_tracked, query_reg_dword, query_reg_string_tracked,
+    open_reg_key_tracked, query_reg_dword_tracked, query_reg_string_tracked,
 };
 use crate::win_wmi::collect_wmi_subscriptions;
 use std::path::PathBuf;
@@ -160,8 +160,20 @@ fn collect_services_inventory(
             .unwrap_or_default(),
             image_path,
             service_dll,
-            start_type: format_service_start(query_reg_dword(sk.0, "Start")),
-            service_type: format_service_type(query_reg_dword(sk.0, "Type")),
+            start_type: format_service_start(query_reg_dword_tracked(
+                sk.0,
+                &svc_label,
+                "Start",
+                truncated,
+                skipped_scopes,
+            )),
+            service_type: format_service_type(query_reg_dword_tracked(
+                sk.0,
+                &svc_label,
+                "Type",
+                truncated,
+                skipped_scopes,
+            )),
             object_name: query_reg_string_tracked(
                 sk.0,
                 &svc_label,
@@ -381,13 +393,31 @@ fn collect_defender_state(
         match open_reg_key_rc(HKEY_LOCAL_MACHINE, base) {
             Ok(k) => {
                 snap.present = true;
-                if let Some(v) = query_reg_dword(k.0, "DisableAntiSpyware") {
+                if let Some(v) = query_reg_dword_tracked(
+                    k.0,
+                    base,
+                    "DisableAntiSpyware",
+                    truncated,
+                    skipped_scopes,
+                ) {
                     snap.antispyware_disabled = Some(snap.antispyware_disabled.unwrap_or(false) || v != 0);
                 }
-                if let Some(v) = query_reg_dword(k.0, "DisableAntiVirus") {
+                if let Some(v) = query_reg_dword_tracked(
+                    k.0,
+                    base,
+                    "DisableAntiVirus",
+                    truncated,
+                    skipped_scopes,
+                ) {
                     snap.antispyware_disabled = Some(snap.antispyware_disabled.unwrap_or(false) || v != 0);
                 }
-                if let Some(v) = query_reg_dword(k.0, "PassiveMode") {
+                if let Some(v) = query_reg_dword_tracked(
+                    k.0,
+                    base,
+                    "PassiveMode",
+                    truncated,
+                    skipped_scopes,
+                ) {
                     snap.passive_mode = Some(snap.passive_mode.unwrap_or(false) || v != 0);
                 }
             }
@@ -403,14 +433,32 @@ fn collect_defender_state(
         match open_reg_key_rc(HKEY_LOCAL_MACHINE, &rtp) {
             Ok(k) => {
                 snap.present = true;
-                if let Some(v) = query_reg_dword(k.0, "DisableRealtimeMonitoring") {
+                if let Some(v) = query_reg_dword_tracked(
+                    k.0,
+                    &rtp,
+                    "DisableRealtimeMonitoring",
+                    truncated,
+                    skipped_scopes,
+                ) {
                     snap.realtime_disabled = Some(snap.realtime_disabled.unwrap_or(false) || v != 0);
                 }
-                if let Some(v) = query_reg_dword(k.0, "DisableBehaviorMonitoring") {
+                if let Some(v) = query_reg_dword_tracked(
+                    k.0,
+                    &rtp,
+                    "DisableBehaviorMonitoring",
+                    truncated,
+                    skipped_scopes,
+                ) {
                     snap.behavior_monitoring_disabled =
                         Some(snap.behavior_monitoring_disabled.unwrap_or(false) || v != 0);
                 }
-                if let Some(v) = query_reg_dword(k.0, "DisableIOAVProtection") {
+                if let Some(v) = query_reg_dword_tracked(
+                    k.0,
+                    &rtp,
+                    "DisableIOAVProtection",
+                    truncated,
+                    skipped_scopes,
+                ) {
                     snap.ioav_disabled = Some(snap.ioav_disabled.unwrap_or(false) || v != 0);
                 }
             }
@@ -470,7 +518,13 @@ fn collect_defender_state(
     match open_reg_key_rc(HKEY_LOCAL_MACHINE, feat_key) {
         Ok(fk) => {
             snap.present = true;
-            snap.tamper_protection = query_reg_dword(fk.0, "TamperProtection");
+            snap.tamper_protection = query_reg_dword_tracked(
+                fk.0,
+                feat_key,
+                "TamperProtection",
+                truncated,
+                skipped_scopes,
+            );
         }
         Err(rc) if rc == ERROR_ACCESS_DENIED => snap.access_denied = true,
         Err(rc) if rc != ERROR_FILE_NOT_FOUND => {
