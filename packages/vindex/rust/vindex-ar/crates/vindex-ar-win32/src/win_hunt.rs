@@ -6,38 +6,24 @@ use crate::hunt_os::{
 };
 use crate::process::{collect_toolhelp_entries, query_image_and_cmdline_safe};
 use crate::util::to_wide;
+use crate::win_reg::{
+    enum_string_values_tracked, enum_subkeys_tracked, open_reg_key_tracked,
+    query_reg_string_tracked,
+};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetLogicalDrives, FILE_ATTRIBUTE_REPARSE_POINT,
 };
-use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
-    HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ,
-};
+use windows_sys::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS};
 
 const DRIVE_FIXED: u32 = 3;
 const MAX_IIS_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TASK_XML_BYTES: u64 = 65_536;
 const MAX_TASK_FILES: usize = 512;
-
-struct OwnedRegKey(HKEY);
-
-impl Drop for OwnedRegKey {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-}
 
 #[allow(unsafe_code)]
 fn is_fixed_drive(drive_root: &str) -> bool {
@@ -281,165 +267,53 @@ pub fn enumerate_hunt_processes(
     Ok((out, truncated))
 }
 
-#[allow(unsafe_code)]
-fn open_reg_key(root: HKEY, subkey: &str) -> Option<OwnedRegKey> {
-    let sub_w = to_wide(subkey);
-    let mut h: HKEY = null_mut();
-    let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut h) };
-    if rc == ERROR_SUCCESS && !h.is_null() {
-        Some(OwnedRegKey(h))
-    } else {
-        None
-    }
-}
-
-fn decode_reg_wide_string(val_type: u32, raw: &[u8]) -> Option<String> {
-    if val_type != REG_SZ && val_type != REG_EXPAND_SZ && val_type != REG_MULTI_SZ {
-        return None;
-    }
-    let mut u16s = Vec::with_capacity(raw.len() / 2);
-    for chunk in raw.as_chunks::<2>().0 {
-        u16s.push(u16::from_le_bytes(*chunk));
-    }
-    if val_type == REG_MULTI_SZ {
-        let parts: Vec<String> = u16s
-            .split(|&c| c == 0)
-            .filter(|s| !s.is_empty())
-            .map(String::from_utf16_lossy)
-            .collect();
-        return Some(parts.join("; "));
-    }
-    let nul_pos = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
-    Some(String::from_utf16_lossy(&u16s[..nul_pos]))
-}
-
-#[allow(unsafe_code)]
-fn query_reg_string(h: HKEY, value_name: &str) -> Option<String> {
-    let vn = to_wide(value_name);
-    let mut val_type: u32 = 0;
-    let mut data_buf = vec![0u8; 2048];
-    let mut data_len = data_buf.len() as u32;
-    let rc = unsafe {
-        RegQueryValueExW(
-            h,
-            vn.as_ptr(),
-            null(),
-            &mut val_type,
-            data_buf.as_mut_ptr(),
-            &mut data_len,
-        )
-    };
-    if rc != ERROR_SUCCESS {
-        return None;
-    }
-    decode_reg_wide_string(val_type, &data_buf[..(data_len as usize).min(data_buf.len())])
-}
-
-#[allow(unsafe_code)]
-fn enum_subkeys_checked(h: HKEY, max_keys: usize) -> (Vec<String>, bool) {
-    let mut out = Vec::new();
-    let mut idx: u32 = 0;
-    let mut truncated = false;
-    loop {
-        let mut name_buf = vec![0u16; 256];
-        let mut name_len = name_buf.len() as u32;
-        let rc = unsafe {
-            RegEnumKeyExW(
-                h,
-                idx,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        idx += 1;
-        if rc != ERROR_SUCCESS {
-            break;
-        }
-        if out.len() >= max_keys {
-            truncated = true;
-            break;
-        }
-        out.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
-    }
-    (out, truncated)
-}
-
-fn enum_subkeys(h: HKEY, max_keys: usize) -> Vec<String> {
-    enum_subkeys_checked(h, max_keys).0
-}
-
-#[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
 fn enum_reg_values_into(
     h: HKEY,
     key_label: &str,
     subtype: &'static str,
     max_items: usize,
     out: &mut Vec<HuntPersistenceEntry>,
+    total_bytes: &mut usize,
     scanned: &mut usize,
     truncated: &mut bool,
+    skipped_scopes: &mut Vec<String>,
 ) {
-    let mut idx: u32 = 0;
-    while idx < 256 {
-        let mut name_buf = vec![0u16; 256];
-        let mut name_len = name_buf.len() as u32;
-        let mut val_type: u32 = 0;
-        let mut data_buf = vec![0u8; 2048];
-        let mut data_len = data_buf.len() as u32;
-        let rc = unsafe {
-            RegEnumValueW(
-                h,
-                idx,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                null_mut(),
-                &mut val_type,
-                data_buf.as_mut_ptr(),
-                &mut data_len,
-            )
-        };
-        idx += 1;
-        if rc != ERROR_SUCCESS {
-            break;
-        }
-        let Some(val) = decode_reg_wide_string(
-            val_type,
-            &data_buf[..(data_len as usize).min(data_buf.len())],
-        ) else {
-            continue;
-        };
-        let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-        if name.is_empty() && val.is_empty() {
-            continue;
-        }
+    let vals = enum_string_values_tracked(h, key_label, 256, false, truncated, skipped_scopes);
+    for (name, val) in vals {
         *scanned += 1;
-        if out.len() >= max_items {
-            *truncated = true;
-            break;
-        }
         let loc = if name.is_empty() {
             key_label.to_string()
         } else {
             format!(r"{key_label}\{name}")
         };
-        out.push(HuntPersistenceEntry {
-            subtype,
-            location: loc,
-            detail: val,
-        });
+        if !push_win_persist_entry(
+            out,
+            total_bytes,
+            max_items,
+            HuntPersistenceEntry {
+                subtype,
+                location: loc,
+                detail: val,
+            },
+            truncated,
+            skipped_scopes,
+        ) {
+            break;
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_registry_autoruns_and_hijacks(
     deadline: Instant,
     max_items: usize,
     out: &mut Vec<HuntPersistenceEntry>,
+    total_bytes: &mut usize,
     scanned: &mut usize,
     truncated: &mut bool,
     deadline_hit: &mut bool,
+    skipped_scopes: &mut Vec<String>,
 ) {
     for (sub, subtype) in [
         (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "autorun"),
@@ -454,58 +328,91 @@ fn collect_registry_autoruns_and_hijacks(
             *truncated = true;
             return;
         }
-        if let Some(k) = open_reg_key(HKEY_LOCAL_MACHINE, sub) {
-            enum_reg_values_into(k.0, &format!(r"HKLM\{sub}"), subtype, max_items, out, scanned, truncated);
+        let label = format!(r"HKLM\{sub}");
+        if let Some(k) = open_reg_key_tracked(HKEY_LOCAL_MACHINE, sub, &label, truncated, skipped_scopes) {
+            enum_reg_values_into(
+                k.0, &label, subtype, max_items, out, total_bytes, scanned, truncated, skipped_scopes,
+            );
         }
     }
 
-    if let Some(k) = open_reg_key(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon") {
+    let winlogon_label = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    if let Some(k) = open_reg_key_tracked(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+        winlogon_label,
+        truncated,
+        skipped_scopes,
+    ) {
         for vname in ["Shell", "Userinit", "AppSetup", "Notify"] {
-            if let Some(val) = query_reg_string(k.0, vname) {
+            if let Some(val) = query_reg_string_tracked(k.0, winlogon_label, vname, truncated, skipped_scopes) {
                 *scanned += 1;
-                if out.len() < max_items {
-                    out.push(HuntPersistenceEntry {
+                push_win_persist_entry(
+                    out,
+                    total_bytes,
+                    max_items,
+                    HuntPersistenceEntry {
                         subtype: "winlogon",
-                        location: format!(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\{vname}"),
+                        location: format!(r"{winlogon_label}\{vname}"),
                         detail: val,
-                    });
-                } else {
-                    *truncated = true;
-                }
+                    },
+                    truncated,
+                    skipped_scopes,
+                );
             }
         }
     }
 
-    if let Some(k) = open_reg_key(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows") {
-        if let Some(val) = query_reg_string(k.0, "AppInit_DLLs") {
+    let win_label = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
+    if let Some(k) = open_reg_key_tracked(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows",
+        win_label,
+        truncated,
+        skipped_scopes,
+    ) {
+        if let Some(val) = query_reg_string_tracked(k.0, win_label, "AppInit_DLLs", truncated, skipped_scopes) {
             if !val.trim().is_empty() {
                 *scanned += 1;
-                if out.len() < max_items {
-                    out.push(HuntPersistenceEntry {
+                push_win_persist_entry(
+                    out,
+                    total_bytes,
+                    max_items,
+                    HuntPersistenceEntry {
                         subtype: "autorun",
-                        location: r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows\AppInit_DLLs".to_string(),
+                        location: format!(r"{win_label}\AppInit_DLLs"),
                         detail: val,
-                    });
-                } else {
-                    *truncated = true;
-                }
+                    },
+                    truncated,
+                    skipped_scopes,
+                );
             }
         }
     }
 
-    if let Some(k) = open_reg_key(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Lsa") {
+    let lsa_label = r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa";
+    if let Some(k) = open_reg_key_tracked(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Lsa",
+        lsa_label,
+        truncated,
+        skipped_scopes,
+    ) {
         for vname in ["Security Packages", "Notification Packages", "Authentication Packages"] {
-            if let Some(val) = query_reg_string(k.0, vname) {
+            if let Some(val) = query_reg_string_tracked(k.0, lsa_label, vname, truncated, skipped_scopes) {
                 *scanned += 1;
-                if out.len() < max_items {
-                    out.push(HuntPersistenceEntry {
+                push_win_persist_entry(
+                    out,
+                    total_bytes,
+                    max_items,
+                    HuntPersistenceEntry {
                         subtype: "lsa_package",
-                        location: format!(r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa\{vname}"),
+                        location: format!(r"{lsa_label}\{vname}"),
                         detail: val,
-                    });
-                } else {
-                    *truncated = true;
-                }
+                    },
+                    truncated,
+                    skipped_scopes,
+                );
             }
         }
     }
@@ -514,26 +421,31 @@ fn collect_registry_autoruns_and_hijacks(
         (r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options", "Debugger"),
         (r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SilentProcessExit", "MonitorProcess"),
     ] {
-        if let Some(root) = open_reg_key(HKEY_LOCAL_MACHINE, base_sub) {
-            for sub in enum_subkeys(root.0, 256) {
+        let root_label = format!(r"HKLM\{base_sub}");
+        if let Some(root) = open_reg_key_tracked(HKEY_LOCAL_MACHINE, base_sub, &root_label, truncated, skipped_scopes) {
+            for sub in enum_subkeys_tracked(root.0, &root_label, 256, truncated, skipped_scopes) {
                 if Instant::now() >= deadline {
                     *deadline_hit = true;
                     *truncated = true;
                     return;
                 }
-                if let Some(sk) = open_reg_key(root.0, &sub) {
-                    if let Some(val) = query_reg_string(sk.0, val_name) {
+                let sub_label = format!(r"{root_label}\{sub}");
+                if let Some(sk) = open_reg_key_tracked(root.0, &sub, &sub_label, truncated, skipped_scopes) {
+                    if let Some(val) = query_reg_string_tracked(sk.0, &sub_label, val_name, truncated, skipped_scopes) {
                         if !val.trim().is_empty() {
                             *scanned += 1;
-                            if out.len() < max_items {
-                                out.push(HuntPersistenceEntry {
+                            push_win_persist_entry(
+                                out,
+                                total_bytes,
+                                max_items,
+                                HuntPersistenceEntry {
                                     subtype: "ifeo",
-                                    location: format!(r"HKLM\{base_sub}\{sub}\{val_name}"),
+                                    location: format!(r"{sub_label}\{val_name}"),
                                     detail: val,
-                                });
-                            } else {
-                                *truncated = true;
-                            }
+                                },
+                                truncated,
+                                skipped_scopes,
+                            );
                         }
                     }
                 }
@@ -542,7 +454,7 @@ fn collect_registry_autoruns_and_hijacks(
     }
 
     // Per-user HKU Run/RunOnce/Policies + COM InprocServer32/LocalServer32/TreatAs hijacks.
-    for sid in enum_subkeys(HKEY_USERS, 64) {
+    for sid in enum_subkeys_tracked(HKEY_USERS, "HKU", 64, truncated, skipped_scopes) {
         if Instant::now() >= deadline {
             *deadline_hit = true;
             *truncated = true;
@@ -560,16 +472,21 @@ fn collect_registry_autoruns_and_hijacks(
                 deadline,
                 max_items,
                 out,
+                total_bytes,
                 scanned,
                 truncated,
                 deadline_hit,
+                skipped_scopes,
             );
             continue;
         }
         for leaf in ["Run", "RunOnce", r"Policies\Explorer\Run"] {
             let sub = format!(r"{sid}\Software\Microsoft\Windows\CurrentVersion\{leaf}");
-            if let Some(k) = open_reg_key(HKEY_USERS, &sub) {
-                enum_reg_values_into(k.0, &format!(r"HKU\{sub}"), "autorun", max_items, out, scanned, truncated);
+            let label = format!(r"HKU\{sub}");
+            if let Some(k) = open_reg_key_tracked(HKEY_USERS, &sub, &label, truncated, skipped_scopes) {
+                enum_reg_values_into(
+                    k.0, &label, "autorun", max_items, out, total_bytes, scanned, truncated, skipped_scopes,
+                );
             }
         }
         let clsid_sub = format!(r"{sid}\Software\Classes\CLSID");
@@ -580,9 +497,11 @@ fn collect_registry_autoruns_and_hijacks(
             deadline,
             max_items,
             out,
+            total_bytes,
             scanned,
             truncated,
             deadline_hit,
+            skipped_scopes,
         );
     }
 }
@@ -595,14 +514,16 @@ fn collect_com_clsid_hijacks(
     deadline: Instant,
     max_items: usize,
     out: &mut Vec<HuntPersistenceEntry>,
+    total_bytes: &mut usize,
     scanned: &mut usize,
     truncated: &mut bool,
     deadline_hit: &mut bool,
+    skipped_scopes: &mut Vec<String>,
 ) {
-    let Some(root) = open_reg_key(hive, subkey) else {
+    let Some(root) = open_reg_key_tracked(hive, subkey, label_prefix, truncated, skipped_scopes) else {
         return;
     };
-    let clsids = enum_subkeys(root.0, 256);
+    let clsids = enum_subkeys_tracked(root.0, label_prefix, 256, truncated, skipped_scopes);
     for clsid in clsids {
         if Instant::now() >= deadline {
             *deadline_hit = true;
@@ -611,19 +532,23 @@ fn collect_com_clsid_hijacks(
         }
         for handler in ["InprocServer32", "LocalServer32", "TreatAs"] {
             let sub = format!(r"{clsid}\{handler}");
-            if let Some(hk) = open_reg_key(root.0, &sub) {
-                if let Some(val) = query_reg_string(hk.0, "") {
+            let h_label = format!(r"{label_prefix}\{clsid}\{handler}");
+            if let Some(hk) = open_reg_key_tracked(root.0, &sub, &h_label, truncated, skipped_scopes) {
+                if let Some(val) = query_reg_string_tracked(hk.0, &h_label, "", truncated, skipped_scopes) {
                     if !val.trim().is_empty() {
                         *scanned += 1;
-                        if out.len() < max_items {
-                            out.push(HuntPersistenceEntry {
+                        push_win_persist_entry(
+                            out,
+                            total_bytes,
+                            max_items,
+                            HuntPersistenceEntry {
                                 subtype: "com_hijack",
-                                location: format!(r"{label_prefix}\{clsid}\{handler}"),
+                                location: h_label,
                                 detail: val,
-                            });
-                        } else {
-                            *truncated = true;
-                        }
+                            },
+                            truncated,
+                            skipped_scopes,
+                        );
                     }
                 }
             }
@@ -964,60 +889,71 @@ fn walk_tasks_dir(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_services_persistence(
     deadline: Instant,
     max_items: usize,
     out: &mut Vec<HuntPersistenceEntry>,
+    total_bytes: &mut usize,
     scanned: &mut usize,
     truncated: &mut bool,
     deadline_hit: &mut bool,
     skipped_scopes: &mut Vec<String>,
 ) {
-    let Some(root) = open_reg_key(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services") else {
+    let root_label = r"HKLM\SYSTEM\CurrentControlSet\Services";
+    let Some(root) = open_reg_key_tracked(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services",
+        root_label,
+        truncated,
+        skipped_scopes,
+    ) else {
         *truncated = true;
         if skipped_scopes.len() < 32 {
-            skipped_scopes.push(r"persist_unreadable:HKLM\SYSTEM\CurrentControlSet\Services".to_string());
+            skipped_scopes.push(format!("persist_unreadable:{root_label}"));
         }
         return;
     };
-    let (names, svc_cap) = enum_subkeys_checked(root.0, 1024);
-    if svc_cap {
-        *truncated = true;
-        if skipped_scopes.len() < 32 {
-            skipped_scopes.push(r"persist_dir_cap:HKLM\SYSTEM\CurrentControlSet\Services".to_string());
-        }
-    }
+    let names = enum_subkeys_tracked(root.0, root_label, 1024, truncated, skipped_scopes);
     for name in names {
         if Instant::now() >= deadline {
             *deadline_hit = true;
             *truncated = true;
             return;
         }
-        let Some(sk) = open_reg_key(root.0, &name) else {
+        let svc_label = format!(r"{root_label}\{name}");
+        let Some(sk) = open_reg_key_tracked(root.0, &name, &svc_label, truncated, skipped_scopes) else {
             continue;
         };
-        let img = query_reg_string(sk.0, "ImagePath").unwrap_or_default();
-        let svc_dll = open_reg_key(sk.0, "Parameters")
-            .and_then(|pk| query_reg_string(pk.0, "ServiceDll"))
+        let img = query_reg_string_tracked(sk.0, &svc_label, "ImagePath", truncated, skipped_scopes)
+            .unwrap_or_default();
+        let params_label = format!(r"{svc_label}\Parameters");
+        let svc_dll = open_reg_key_tracked(sk.0, "Parameters", &params_label, truncated, skipped_scopes)
+            .and_then(|pk| query_reg_string_tracked(pk.0, &params_label, "ServiceDll", truncated, skipped_scopes))
             .unwrap_or_default();
         if img.is_empty() && svc_dll.is_empty() {
             continue;
         }
         *scanned += 1;
-        if out.len() >= max_items {
-            *truncated = true;
-            break;
-        }
         let detail = if svc_dll.is_empty() {
             img
         } else {
             format!("{img} ServiceDll={svc_dll}")
         };
-        out.push(HuntPersistenceEntry {
-            subtype: "service",
-            location: format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}"),
-            detail,
-        });
+        if !push_win_persist_entry(
+            out,
+            total_bytes,
+            max_items,
+            HuntPersistenceEntry {
+                subtype: "service",
+                location: svc_label,
+                detail,
+            },
+            truncated,
+            skipped_scopes,
+        ) {
+            break;
+        }
     }
 }
 
@@ -1034,9 +970,11 @@ pub fn collect_hunt_persistence(deadline: Instant, max_items: usize) -> HuntPers
         deadline,
         max_items,
         &mut out,
+        &mut total_bytes,
         &mut scanned,
         &mut truncated,
         &mut deadline_hit,
+        &mut skipped_scopes,
     );
     collect_startup_folders(
         deadline,
@@ -1075,6 +1013,7 @@ pub fn collect_hunt_persistence(deadline: Instant, max_items: usize) -> HuntPers
         deadline,
         max_items,
         &mut out,
+        &mut total_bytes,
         &mut scanned,
         &mut truncated,
         &mut deadline_hit,

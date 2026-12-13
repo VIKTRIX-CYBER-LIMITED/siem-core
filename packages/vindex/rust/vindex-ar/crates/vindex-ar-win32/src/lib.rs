@@ -12,12 +12,15 @@ mod hunt_os;
 mod network;
 mod posture_types;
 mod process;
+mod reg_bounds;
 #[cfg(windows)]
 mod util;
 #[cfg(windows)]
 mod win_hunt;
 #[cfg(windows)]
 mod win_posture;
+#[cfg(windows)]
+mod win_reg;
 #[cfg(windows)]
 mod win_wmi;
 mod xml_allowlist;
@@ -66,6 +69,11 @@ pub use process::{
     enumerate_process_modules, is_protected_process_name, map_integrity_rid, resolve_process_tree,
     snapshot_process_tree, LoadedModule, ProcessModulesSnapshot, ProcessSnapshotEntry,
     ProcessTreeNode, ProcessTreeSnapshot,
+};
+pub use reg_bounds::{
+    bounded_enum_subkeys, bounded_enum_values, bounded_query_value, merge_reg_skips, push_reg_skip,
+    record_reg_open_error, RegEnumResult, RegQueryStep, RegStep, INITIAL_REG_VALUE_BYTES,
+    MAX_REG_SKIPPED_SCOPES, MAX_REG_VALUE_BYTES, WIN_ERROR_ACCESS_DENIED, WIN_ERROR_FILE_NOT_FOUND,
 };
 pub use xml_allowlist::{
     parse_iis_application_host_xml, parse_iis_site_web_config_xml, parse_scheduled_task_xml,
