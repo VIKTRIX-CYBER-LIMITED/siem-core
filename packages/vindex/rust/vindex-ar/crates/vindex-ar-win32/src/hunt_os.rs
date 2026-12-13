@@ -22,6 +22,11 @@ pub const WINDOWS_OS_TOP_LEVEL_EXCLUDES: &[&str] = &[
     "documents and settings",
     "system volume information",
     "$recycle.bin",
+    "$windows.~bt",
+    "$windows.~ws",
+    "$sysreset",
+    "$getcurrent",
+    "$winreagent",
     "recovery",
     "msocache",
     "config.msi",
@@ -90,16 +95,29 @@ pub struct HuntRootSpec {
     pub priority: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HuntDiscoveryResult {
     pub roots: Vec<HuntRootSpec>,
     pub total_discovered: usize,
     pub truncated: bool,
+    pub unavailable_extra_roots: Vec<(String, &'static str)>,
+    pub skipped_scopes: Vec<String>,
+    pub truncation_reasons: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HuntPersistenceResult {
+    pub entries: Vec<HuntPersistenceEntry>,
+    pub scanned: usize,
+    pub truncated: bool,
+    pub deadline_hit: bool,
+    pub skipped_scopes: Vec<String>,
+    pub truncation_reasons: Vec<&'static str>,
 }
 
 pub fn is_excluded_windows_top_dir(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
-    if low.is_empty() || low.starts_with('$') || low.starts_with('.') || low.starts_with('~') {
+    if low.is_empty() || low == "." || low == ".." {
         return true;
     }
     WINDOWS_OS_TOP_LEVEL_EXCLUDES.contains(&low.as_str())
@@ -107,7 +125,7 @@ pub fn is_excluded_windows_top_dir(name: &str) -> bool {
 
 pub fn is_excluded_linux_top_dir(name: &str) -> bool {
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.starts_with('.') {
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return true;
     }
     LINUX_OS_TOP_LEVEL_EXCLUDES.contains(&trimmed)
@@ -172,13 +190,22 @@ pub fn order_hunt_roots(
     let total_discovered = ordered.len();
     let cap = max_roots.max(1);
     let truncated = total_discovered > cap;
+    let mut skipped_scopes = Vec::new();
+    let mut truncation_reasons = Vec::new();
     if truncated {
+        for dropped in ordered.iter().skip(cap).take(16) {
+            skipped_scopes.push(format!("root_count_cap:{}", dropped.path.display()));
+        }
+        truncation_reasons.push("root_count_cap");
         ordered.truncate(cap);
     }
     HuntDiscoveryResult {
         roots: ordered,
         total_discovered,
         truncated,
+        unavailable_extra_roots: Vec::new(),
+        skipped_scopes,
+        truncation_reasons,
     }
 }
 
@@ -312,11 +339,34 @@ pub fn discover_linux_hunt_roots_in(
             .unwrap_or(false)
     };
 
-    let extra: Vec<PathBuf> = extra_roots
-        .iter()
-        .map(PathBuf::from)
-        .filter(|p| is_safe_dir(p))
-        .collect();
+    let mut extra: Vec<PathBuf> = Vec::new();
+    let mut unavailable_extra: Vec<(String, &'static str)> = Vec::new();
+    for raw in extra_roots {
+        let p = PathBuf::from(raw);
+        match fs::symlink_metadata(&p) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                unavailable_extra.push((raw.clone(), "reparse_skipped"));
+            }
+            Ok(meta) if meta.is_dir() => {
+                if fs::read_dir(&p).is_ok() {
+                    extra.push(p);
+                } else {
+                    unavailable_extra.push((raw.clone(), "root_unreadable"));
+                }
+            }
+            _ => {
+                unavailable_extra.push((raw.clone(), "requested_root_unavailable"));
+            }
+        }
+    }
+
+    let mut skipped_scopes: Vec<String> = Vec::new();
+    let mut truncation_reasons: Vec<&'static str> = Vec::new();
+    let mut mark_reason = |r: &'static str| {
+        if !truncation_reasons.contains(&r) {
+            truncation_reasons.push(r);
+        }
+    };
 
     let mut tier1 = Vec::new();
     for rel in ["tmp", "var/tmp", "dev/shm", "var/www", "srv", "opt"] {
@@ -329,18 +379,38 @@ pub fn discover_linux_hunt_roots_in(
     let mut tier2_pairs: Vec<(PathBuf, i64)> = Vec::new();
     let home_dir = fs_root.join("home");
     if is_safe_dir(&home_dir) {
-        if let Ok(entries) = fs::read_dir(&home_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if let Ok(meta) = fs::symlink_metadata(&p) {
-                    if meta.is_dir() && !meta.file_type().is_symlink() {
-                        tier2_pairs.push((p, mtime_secs(&meta)));
+        match fs::read_dir(&home_dir) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let Ok(e) = entry_res else {
+                        mark_reason("root_unreadable");
+                        continue;
+                    };
+                    let p = e.path();
+                    if let Ok(meta) = fs::symlink_metadata(&p) {
+                        if meta.is_dir() && !meta.file_type().is_symlink() {
+                            tier2_pairs.push((p, mtime_secs(&meta)));
+                        }
                     }
+                }
+            }
+            Err(_) => {
+                mark_reason("root_unreadable");
+                if skipped_scopes.len() < 32 {
+                    skipped_scopes.push(format!("root_unreadable:{}", home_dir.display()));
                 }
             }
         }
     }
     tier2_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if tier2_pairs.len() > 16 {
+        mark_reason("user_dir_cap");
+        for (dropped, _) in tier2_pairs.iter().skip(16).take(16) {
+            if skipped_scopes.len() < 32 {
+                skipped_scopes.push(format!("user_dir_cap:{}", dropped.display()));
+            }
+        }
+    }
     let mut tier2: Vec<PathBuf> = tier2_pairs.into_iter().take(16).map(|(p, _)| p).collect();
     let root_home = fs_root.join("root");
     if is_safe_dir(&root_home) {
@@ -348,34 +418,133 @@ pub fn discover_linux_hunt_roots_in(
     }
 
     let mut tier3: Vec<(PathBuf, i64)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(fs_root) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if is_excluded_linux_top_dir(&name) {
-                continue;
+    // F3: include common Linux staging directories under /var as low-priority tier-3 roots.
+    for rel in ["var/lib", "var/cache", "var/spool"] {
+        let p = fs_root.join(rel);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                tier3.push((p, mtime_secs(&meta)));
             }
-            let p = e.path();
-            if let Ok(meta) = fs::symlink_metadata(&p) {
-                if meta.is_dir() && !meta.file_type().is_symlink() {
-                    tier3.push((p, mtime_secs(&meta)));
+        }
+    }
+    match fs::read_dir(fs_root) {
+        Ok(entries) => {
+            for entry_res in entries {
+                let Ok(e) = entry_res else {
+                    mark_reason("root_unreadable");
+                    continue;
+                };
+                let name = e.file_name().to_string_lossy().into_owned();
+                if is_excluded_linux_top_dir(&name) {
+                    continue;
                 }
+                let p = e.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        tier3.push((p, mtime_secs(&meta)));
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            mark_reason("root_unreadable");
+            if skipped_scopes.len() < 32 {
+                skipped_scopes.push(format!("root_unreadable:{}", fs_root.display()));
             }
         }
     }
 
-    order_hunt_roots(extra, tier1, tier2, tier3, max_roots, false)
+    let mut result = order_hunt_roots(extra, tier1, tier2, tier3, max_roots, false);
+    if !unavailable_extra.is_empty() || !truncation_reasons.is_empty() {
+        result.truncated = true;
+    }
+    result.unavailable_extra_roots = unavailable_extra;
+    for r in truncation_reasons {
+        if !result.truncation_reasons.contains(&r) {
+            result.truncation_reasons.push(r);
+        }
+    }
+    for s in skipped_scopes {
+        if result.skipped_scopes.len() < 32 {
+            result.skipped_scopes.push(s);
+        }
+    }
+    result
 }
 
-fn read_small_text_no_symlink(path: &Path, max_bytes: u64) -> Option<String> {
+const MAX_PERSIST_FILE_BYTES: u64 = 16_384;
+
+fn read_small_text_no_symlink(path: &Path, max_bytes: u64) -> Result<String, &'static str> {
     use std::io::Read;
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return None;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("not_found"),
+        Err(_) => return Err("persist_unreadable"),
+    };
+    if meta.file_type().is_symlink() {
+        return Err("reparse_skipped");
     }
-    let f = fs::File::open(path).ok()?;
+    if !meta.is_file() {
+        return Err("not_a_file");
+    }
+    let file = fs::File::open(path).map_err(|_| "persist_unreadable")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fmeta = file.metadata().map_err(|_| "persist_unreadable")?;
+        if !fmeta.is_file() || fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+            return Err("reparse_skipped");
+        }
+    }
     let mut buf = Vec::new();
-    f.take(max_bytes).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    file.take(max_bytes)
+        .read_to_end(&mut buf)
+        .map_err(|_| "persist_unreadable")?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Summarize an `authorized_keys` file WITHOUT ever returning raw SSH key material (F4).
+pub fn summarize_authorized_keys_no_body(raw: &str) -> String {
+    let mut count = 0usize;
+    let mut summaries: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        count += 1;
+        if summaries.len() >= 16 {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let key_idx = tokens.iter().position(|t| {
+            t.starts_with("ssh-")
+                || t.starts_with("ecdsa-")
+                || t.starts_with("sk-ssh-")
+                || t.starts_with("sk-ecdsa-")
+        });
+        let summary = match key_idx {
+            Some(idx) => {
+                let ktype = tokens[idx];
+                let comment = if idx + 2 < tokens.len() {
+                    tokens[idx + 2..].join(" ")
+                } else {
+                    String::new()
+                };
+                if comment.is_empty() {
+                    format!("type={ktype}")
+                } else {
+                    format!("type={ktype} comment={comment}")
+                }
+            }
+            None => "entry=<redacted>".to_string(),
+        };
+        summaries.push(summary);
+    }
+    if count == 0 {
+        return String::new();
+    }
+    format!("authorized_keys_entries={count}; {}", summaries.join(" | "))
 }
 
 struct PersistCollector {
@@ -385,6 +554,8 @@ struct PersistCollector {
     scanned: usize,
     truncated: bool,
     deadline_hit: bool,
+    skipped_scopes: Vec<String>,
+    truncation_reasons: Vec<&'static str>,
 }
 
 impl PersistCollector {
@@ -396,6 +567,18 @@ impl PersistCollector {
             scanned: 0,
             truncated: false,
             deadline_hit: false,
+            skipped_scopes: Vec::new(),
+            truncation_reasons: Vec::new(),
+        }
+    }
+
+    fn record_skip(&mut self, reason: &'static str, scope: &str) {
+        self.truncated = true;
+        if !self.truncation_reasons.contains(&reason) {
+            self.truncation_reasons.push(reason);
+        }
+        if self.skipped_scopes.len() < 32 {
+            self.skipped_scopes.push(format!("{reason}:{scope}"));
         }
     }
 
@@ -405,38 +588,82 @@ impl PersistCollector {
             self.truncated = true;
             return;
         }
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return;
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                self.record_skip("persist_unreadable", &path.to_string_lossy());
+                return;
+            }
         };
-        if !meta.is_file() || meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() {
+            self.record_skip("reparse_skipped", &path.to_string_lossy());
+            return;
+        }
+        if !meta.is_file() {
             return;
         }
         if self.out.len() >= self.max_items {
-            self.truncated = true;
+            self.record_skip("persistence_cap", &path.to_string_lossy());
             return;
         }
         self.scanned += 1;
-        if let Some(txt) = read_small_text_no_symlink(path, 65_536) {
-            self.out.push(HuntPersistenceEntry {
-                subtype,
-                location: path.to_string_lossy().into_owned(),
-                detail: txt,
-            });
+        match read_small_text_no_symlink(path, MAX_PERSIST_FILE_BYTES) {
+            Ok(txt) => {
+                let detail = if subtype == "ssh_authorized_keys" {
+                    summarize_authorized_keys_no_body(&txt)
+                } else {
+                    txt
+                };
+                if !detail.is_empty() {
+                    self.out.push(HuntPersistenceEntry {
+                        subtype,
+                        location: path.to_string_lossy().into_owned(),
+                        detail,
+                    });
+                }
+            }
+            Err("not_found") | Err("not_a_file") => {}
+            Err(reason) => {
+                self.record_skip(reason, &path.to_string_lossy());
+            }
         }
     }
 
     fn push_dir(&mut self, dir: &Path, subtype: &'static str) {
-        let Ok(meta) = fs::symlink_metadata(dir) else {
-            return;
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => {
+                self.record_skip("persist_unreadable", &dir.to_string_lossy());
+                return;
+            }
         };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() {
+            self.record_skip("reparse_skipped", &dir.to_string_lossy());
             return;
         }
-        let Ok(entries) = fs::read_dir(dir) else {
+        if !meta.is_dir() {
             return;
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                self.record_skip("persist_unreadable", &dir.to_string_lossy());
+                return;
+            }
         };
-        let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry_res in entries {
+            match entry_res {
+                Ok(e) => files.push(e.path()),
+                Err(_) => self.record_skip("persist_unreadable", &dir.to_string_lossy()),
+            }
+        }
         files.sort();
+        if files.len() > 128 {
+            self.record_skip("persist_dir_cap", &dir.to_string_lossy());
+        }
         for fp in files.into_iter().take(128) {
             if Instant::now() >= self.deadline {
                 self.deadline_hit = true;
@@ -455,7 +682,7 @@ pub fn collect_linux_persistence_in(
     fs_root: &Path,
     deadline: Instant,
     max_items: usize,
-) -> (Vec<HuntPersistenceEntry>, usize, bool, bool) {
+) -> HuntPersistenceResult {
     let mut acc = PersistCollector::new(deadline, max_items);
 
     for (rel, subtype) in [
@@ -490,39 +717,61 @@ pub fn collect_linux_persistence_in(
     let home_dir = fs_root.join("home");
     if let Ok(meta) = fs::symlink_metadata(&home_dir) {
         if meta.is_dir() && !meta.file_type().is_symlink() {
-            if let Ok(entries) = fs::read_dir(&home_dir) {
-                let mut users: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                users.sort();
-                for user_dir in users.into_iter().take(16) {
-                    if Instant::now() >= acc.deadline {
-                        acc.deadline_hit = true;
-                        acc.truncated = true;
-                        break;
+            match fs::read_dir(&home_dir) {
+                Ok(entries) => {
+                    let mut users: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                    users.sort();
+                    if users.len() > 16 {
+                        for dropped in users.iter().skip(16).take(8) {
+                            acc.record_skip("user_dir_cap", &dropped.to_string_lossy());
+                        }
                     }
-                    let Ok(umeta) = fs::symlink_metadata(&user_dir) else {
-                        continue;
-                    };
-                    if !umeta.is_dir() || umeta.file_type().is_symlink() {
-                        continue;
+                    for user_dir in users.into_iter().take(16) {
+                        if Instant::now() >= acc.deadline {
+                            acc.deadline_hit = true;
+                            acc.truncated = true;
+                            break;
+                        }
+                        let Ok(umeta) = fs::symlink_metadata(&user_dir) else {
+                            acc.record_skip("persist_unreadable", &user_dir.to_string_lossy());
+                            continue;
+                        };
+                        if umeta.file_type().is_symlink() {
+                            acc.record_skip("reparse_skipped", &user_dir.to_string_lossy());
+                            continue;
+                        }
+                        if !umeta.is_dir() {
+                            continue;
+                        }
+                        acc.push_file(&user_dir.join(".ssh/authorized_keys"), "ssh_authorized_keys");
+                        acc.push_dir(&user_dir.join(".config/systemd/user"), "systemd_user_unit");
+                        for dot in [".bashrc", ".profile"] {
+                            acc.push_file(&user_dir.join(dot), "shell_profile");
+                        }
                     }
-                    acc.push_file(&user_dir.join(".ssh/authorized_keys"), "ssh_authorized_keys");
-                    acc.push_dir(&user_dir.join(".config/systemd/user"), "systemd_user_unit");
-                    for dot in [".bashrc", ".profile"] {
-                        acc.push_file(&user_dir.join(dot), "shell_profile");
-                    }
+                }
+                Err(_) => {
+                    acc.record_skip("persist_unreadable", &home_dir.to_string_lossy());
                 }
             }
         }
     }
 
-    (acc.out, acc.scanned, acc.truncated, acc.deadline_hit)
+    HuntPersistenceResult {
+        entries: acc.out,
+        scanned: acc.scanned,
+        truncated: acc.truncated,
+        deadline_hit: acc.deadline_hit,
+        skipped_scopes: acc.skipped_scopes,
+        truncation_reasons: acc.truncation_reasons,
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
     use super::{
         collect_linux_persistence_in, discover_linux_hunt_roots_in, read_small_text_no_symlink,
-        HuntDiscoveryResult, HuntPersistenceEntry, HuntProcessEntry,
+        HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEntry,
     };
     use std::fs::{self, File};
     use std::os::unix::fs::MetadataExt;
@@ -556,9 +805,11 @@ mod imp {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let cmd = read_small_text_no_symlink(&pdir.join("cmdline"), 2_048)
+                .ok()
                 .map(|s| s.replace('\0', " ").trim().to_string())
                 .unwrap_or_default();
-            let status = read_small_text_no_symlink(&pdir.join("status"), 2_048).unwrap_or_default();
+            let status =
+                read_small_text_no_symlink(&pdir.join("status"), 2_048).unwrap_or_default();
             let mut comm = String::new();
             let mut ppid = 0u32;
             for line in status.lines() {
@@ -582,7 +833,7 @@ mod imp {
     pub fn collect_hunt_persistence(
         deadline: Instant,
         max_items: usize,
-    ) -> (Vec<HuntPersistenceEntry>, usize, bool, bool) {
+    ) -> HuntPersistenceResult {
         collect_linux_persistence_in(Path::new("/"), deadline, max_items)
     }
 
@@ -612,3 +863,75 @@ pub use imp::{
     collect_hunt_persistence, discover_hunt_roots, enumerate_hunt_processes, is_reparse_metadata,
     open_hunt_file,
 };
+
+#[cfg(test)]
+mod r_hunt1_os_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn f1_f2_f3_f4_discovery_and_persistence_caps_and_redaction() {
+        let base = std::env::temp_dir().join(format!("vindex-rhunt1-os-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // F3: /var/lib, /var/spool, and top-level /.payload must be discovered as tier-3 roots.
+        for rel in ["var/lib/app", "var/spool/cron", ".payload", "etc/cron.d"] {
+            fs::create_dir_all(base.join(rel)).unwrap();
+        }
+        // F1: 20 /home users (>16 cap) -> truncated + user_dir_cap + skipped_scopes named.
+        for i in 0..20 {
+            fs::create_dir_all(base.join(format!("home/user_{i:02}/.ssh"))).unwrap();
+            fs::write(
+                base.join(format!("home/user_{i:02}/.ssh/authorized_keys")),
+                format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISecretBody{i:02} user{i:02}@lab\n"),
+            )
+            .unwrap();
+        }
+        // F1: 140 cron files (>128 cap) -> truncated + persist_dir_cap.
+        for i in 0..140 {
+            fs::write(base.join(format!("etc/cron.d/job_{i:03}")), "* * * * * root true\n").unwrap();
+        }
+        // F2: missing extra root + symlink extra root -> recorded in unavailable_extra_roots.
+        let missing_extra = base.join("does_not_exist").to_string_lossy().into_owned();
+        #[cfg(unix)]
+        let sym_extra = {
+            let s = base.join("extra_sym");
+            std::os::unix::fs::symlink(base.join("var/lib"), &s).unwrap();
+            s.to_string_lossy().into_owned()
+        };
+        #[cfg(not(unix))]
+        let sym_extra = missing_extra.clone();
+
+        let disc = discover_linux_hunt_roots_in(&base, &[missing_extra.clone(), sym_extra], 48);
+        assert!(disc.truncated);
+        assert!(disc.truncation_reasons.contains(&"user_dir_cap"));
+        assert!(disc.skipped_scopes.iter().any(|s| s.starts_with("user_dir_cap:")));
+        assert!(disc.unavailable_extra_roots.iter().any(|(p, r)| p == &missing_extra && *r == "requested_root_unavailable"));
+        #[cfg(unix)]
+        assert!(disc.unavailable_extra_roots.iter().any(|(_, r)| *r == "reparse_skipped"));
+
+        let strs: Vec<String> = disc.roots.iter().map(|r| r.path.to_string_lossy().into_owned()).collect();
+        assert!(strs.iter().any(|s| s.ends_with("/var/lib")));
+        assert!(strs.iter().any(|s| s.ends_with("/var/spool")));
+        assert!(strs.iter().any(|s| s.ends_with("/.payload")));
+
+        // F3 Windows top-level excludes: explicit NTFS $ dirs excluded, attacker .payload/$staging/~drop NOT excluded.
+        assert!(is_excluded_windows_top_dir("$Recycle.Bin"));
+        assert!(is_excluded_windows_top_dir("$Windows.~BT"));
+        assert!(!is_excluded_windows_top_dir(".payload"));
+        assert!(!is_excluded_windows_top_dir("$staging"));
+        assert!(!is_excluded_windows_top_dir("~drop"));
+
+        // F1 + F4: persistence collector flags user_dir_cap + persist_dir_cap, and never emits authorized_keys bodies.
+        let pres = collect_linux_persistence_in(&base, Instant::now() + Duration::from_secs(5), 512);
+        assert!(pres.truncated);
+        assert!(pres.truncation_reasons.contains(&"user_dir_cap"));
+        assert!(pres.truncation_reasons.contains(&"persist_dir_cap"));
+        assert!(pres.skipped_scopes.iter().any(|s| s.starts_with("persist_dir_cap:")));
+        let ssh_entries: Vec<&HuntPersistenceEntry> = pres.entries.iter().filter(|e| e.subtype == "ssh_authorized_keys").collect();
+        assert!(!ssh_entries.is_empty());
+        assert!(ssh_entries.iter().all(|e| !e.detail.contains("AAAAC3NzaC1lZDI1NTE5")));
+        assert!(ssh_entries.iter().any(|e| e.detail.contains("@lab")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

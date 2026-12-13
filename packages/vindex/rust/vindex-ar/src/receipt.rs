@@ -8,7 +8,6 @@ use vindex_ar_win32::AuthenticodeInfo;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MAX_RECEIPT_PART_BYTES: usize = 16_384;
-pub const MAX_RECEIPT_BYTES: usize = MAX_RECEIPT_PART_BYTES;
 pub const MAX_RECEIPT_PARTS: usize = 4;
 pub const MAX_RECEIPT_TOTAL_BYTES: usize = MAX_RECEIPT_PART_BYTES * MAX_RECEIPT_PARTS;
 pub const MAX_ZONE_ADS_BYTES: usize = 4_096;
@@ -111,7 +110,7 @@ pub struct HuntHitReceipt {
     pub sha256: Option<String>,
 }
 
-/// Per-root coverage accounting for `hunt_ioc` (F4: makes truncation/deadline explicit).
+/// Per-root coverage accounting for `hunt_ioc` (F4: makes truncation/deadline/skips explicit).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct HuntRootCoverageReceipt {
     pub root: String,
@@ -119,6 +118,7 @@ pub struct HuntRootCoverageReceipt {
     pub files_discovered: usize,
     pub files_scanned: usize,
     pub files_hashed: usize,
+    pub files_skipped: usize,
     pub hits: usize,
     pub truncated: bool,
     pub deadline_reached: bool,
@@ -194,6 +194,10 @@ pub struct ArReceiptBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncation_reasons: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_scopes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub roots_discovered: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roots_completed: Option<usize>,
@@ -263,6 +267,8 @@ impl ArReceiptBody {
             scan_truncated: None,
             deadline_reached: None,
             truncation_reasons: None,
+            skipped_scopes: None,
+            skipped_count: None,
             roots_discovered: None,
             roots_completed: None,
             root_coverage: None,
@@ -425,6 +431,75 @@ const INLINE_SECRET_KEYS: &[&str] = &[
     "p",
 ];
 
+const INLINE_SECRET_SUBSTRINGS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "api-key",
+    "access_key",
+    "access-key",
+    "private_key",
+    "private-key",
+    "client_secret",
+    "client-secret",
+    "decryptionkey",
+    "validationkey",
+    "connectionstring",
+    "credential",
+    "pgpass",
+    "auth_key",
+    "signing_key",
+    "master_key",
+];
+
+fn is_sensitive_key_name(norm_key: &str) -> bool {
+    if INLINE_SECRET_KEYS.contains(&norm_key) {
+        return true;
+    }
+    if INLINE_SECRET_SUBSTRINGS.iter().any(|s| norm_key.contains(s)) {
+        return true;
+    }
+    norm_key.ends_with("_key")
+        || norm_key.ends_with("-key")
+        || norm_key.ends_with("_pwd")
+        || norm_key.ends_with("-pwd")
+        || norm_key.ends_with("_pass")
+        || norm_key.ends_with("-pass")
+}
+
+fn looks_like_standalone_secret(tok: &str) -> bool {
+    let trimmed = tok.trim_matches(['"', '\'', ';', ',']);
+    if trimmed.len() >= 20
+        && (trimmed.starts_with("AKIA") || trimmed.starts_with("ASIA"))
+        && trimmed[..20]
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return true;
+    }
+    if trimmed.starts_with("ghp_")
+        || trimmed.starts_with("gho_")
+        || trimmed.starts_with("github_pat_")
+        || trimmed.starts_with("glpat-")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.starts_with("xoxp-")
+        || trimmed.starts_with("xoxa-")
+        || trimmed.starts_with("sk-live-")
+        || trimmed.starts_with("sk_live_")
+        || trimmed.starts_with("AIza")
+    {
+        return trimmed.len() >= 16;
+    }
+    if trimmed.starts_with("eyJ") && trimmed.len() >= 24 && trimmed.matches('.').count() >= 2 {
+        return true;
+    }
+    false
+}
+
 fn redact_single_token(tok: &str) -> String {
     let lower = tok.to_ascii_lowercase();
     if lower.starts_with("http://")
@@ -440,21 +515,38 @@ fn redact_single_token(tok: &str) -> String {
     }
     if let Some(sep_idx) = tok.find(['=', ':']) {
         let key_part = &tok[..sep_idx];
+        let val_part = &tok[sep_idx + 1..];
         let norm_key = key_part
             .trim_start_matches(['-', '/', '"', '\''])
             .to_ascii_lowercase();
-        if INLINE_SECRET_KEYS.contains(&norm_key.as_str()) {
+        if is_sensitive_key_name(&norm_key) || looks_like_standalone_secret(val_part) {
             let sep = &tok[sep_idx..sep_idx + 1];
             return format!("{key_part}{sep}[REDACTED]");
         }
     }
+    if looks_like_standalone_secret(tok) {
+        return "[REDACTED]".to_string();
+    }
     tok.to_string()
 }
 
-/// Redact credential-like command-line arguments (`Authorization:`, `Bearer`, `-p`,
-/// `password=`, secret URL userinfo/query strings) and cap to [`MAX_CMDLINE_LEN`] bytes.
+/// Redact credential-like command-line arguments, env assignments (`*SECRET*`, `*TOKEN*`,
+/// `*PASSWORD*`, `*KEY*`), known credential prefixes, and secret URL userinfo/query strings,
+/// capping to [`MAX_CMDLINE_LEN`] bytes.
 pub fn redact_cmdline(raw: &str) -> String {
-    let clean = sanitize_field(raw.trim(), MAX_CMDLINE_SCAN_BYTES);
+    redact_secret_text(raw, MAX_CMDLINE_LEN)
+}
+
+/// Redact secrets across arbitrary line/command text and bound output to `max_len` bytes.
+pub fn redact_secret_text(raw: &str, max_len: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains("PRIVATE KEY-----") {
+        return "[REDACTED_PRIVATE_KEY]".to_string();
+    }
+    let clean = sanitize_field(trimmed, MAX_CMDLINE_SCAN_BYTES);
     if clean.is_empty() {
         return String::new();
     }
@@ -478,7 +570,7 @@ pub fn redact_cmdline(raw: &str) -> String {
         }
         out_tokens.push(redact_single_token(tok));
     }
-    sanitize_field(&out_tokens.join(" "), MAX_CMDLINE_LEN)
+    sanitize_field(&out_tokens.join(" "), max_len)
 }
 
 pub fn parse_zone_identifier(raw: &str) -> Option<ZoneIdentifierReceipt> {

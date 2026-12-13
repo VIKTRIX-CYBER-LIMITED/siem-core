@@ -32,8 +32,8 @@ use vindex_ar_win32::{
     extract_iis_module_entries, extract_task_xml_action, is_excluded_windows_top_dir,
     is_protected_process_name, map_integrity_rid, map_tcp_state_ocsf, ntohs_u32, order_hunt_roots,
     resolve_process_tree, AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceEntry,
-    HuntProcessEntry, HuntRootSpec, LoadedModule, ProcessModulesSnapshot, ProcessSnapshotEntry,
-    ProcessSocket, TcpOwner,
+    HuntPersistenceResult, HuntProcessEntry, HuntRootSpec, LoadedModule, ProcessModulesSnapshot,
+    ProcessSnapshotEntry, ProcessSocket, TcpOwner,
 };
 
 const TENANT_UUID: &str = "00000000-0000-4000-8000-000000000001";
@@ -754,10 +754,18 @@ impl EndpointHost for FakeHuntHost {
         let total = out.len();
         let trunc = self.roots_truncated || total > max_roots;
         out.truncate(max_roots);
-        HuntDiscoveryResult { roots: out, total_discovered: total, truncated: trunc }
+        HuntDiscoveryResult {
+            roots: out, total_discovered: total, truncated: trunc,
+            unavailable_extra_roots: Vec::new(), skipped_scopes: Vec::new(), truncation_reasons: Vec::new(),
+        }
     }
     fn enumerate_hunt_processes(&self, _: usize) -> Result<(Vec<HuntProcessEntry>, bool), &'static str> { Ok((self.procs.clone(), false)) }
-    fn collect_hunt_persistence(&self, _: Instant, _: usize) -> (Vec<HuntPersistenceEntry>, usize, bool, bool) { (self.persistence.clone(), self.persistence.len(), false, false) }
+    fn collect_hunt_persistence(&self, _: Instant, _: usize) -> HuntPersistenceResult {
+        HuntPersistenceResult {
+            entries: self.persistence.clone(), scanned: self.persistence.len(),
+            truncated: false, deadline_hit: false, skipped_scopes: Vec::new(), truncation_reasons: Vec::new(),
+        }
+    }
     fn open_hunt_file(&self, path: &Path) -> Result<File, &'static str> { vindex_ar_win32::open_hunt_file(path) }
 }
 
@@ -843,7 +851,7 @@ fn hunt_ioc_deadline_truncation_never_clean_and_renamed_pe_elf_found_by_hash() {
     assert_eq!((&r_tiny["hit_count"], &r_tiny["roots_discovered"], &r_tiny["roots_completed"]), (&json!(0), &json!(3), &json!(0)));
     assert_eq!((&r_tiny["root_coverage"][2]["completed"], &r_tiny["ocsf_class_uids"]), (&json!(false), &json!([6007])));
 
-    // 1b. F4 mid-walk total-file cap: root_a completes, root_last is cut off -> partial, NEVER clean=true.
+    // 1b. F4 mid-walk total-file cap: root_last cut off -> partial, NEVER clean=true.
     let cap_limits = HuntLimits { max_total_files: 1, ..Default::default() };
     let host_cap = FakeHuntHost {
         os_name: "linux", roots: specs.clone(), roots_truncated: false,
@@ -855,10 +863,9 @@ fn hunt_ioc_deadline_truncation_never_clean_and_renamed_pe_elf_found_by_hash() {
         "a1000000000000000000000000000007",
     );
     assert_eq!((rc, &r_cap["status"], &r_cap["clean"], &r_cap["scan_truncated"]), (0, &json!("partial"), &json!(false), &json!(true)));
-    assert_eq!((&r_cap["roots_discovered"], &r_cap["roots_completed"]), (&json!(3), &json!(1)));
-    assert_eq!((&r_cap["root_coverage"][0]["completed"], &r_cap["root_coverage"][2]["completed"]), (&json!(true), &json!(false)));
+    assert_eq!((&r_cap["roots_discovered"], &r_cap["root_coverage"][2]["completed"]), (&json!(3), &json!(false)));
 
-    // 2. Normal deadline: hash hunt finds renamed PE via MZ magic probe, ignores symlink & decoy.
+    // 2. Normal deadline: finds renamed PE via MZ probe; symlink skip marks reparse_skipped -> partial (R-HUNT-1 F1).
     let host_full = FakeHuntHost {
         os_name: "linux", roots: specs, roots_truncated: false,
         procs: vec![], persistence: vec![], limits: HuntLimits::default(),
@@ -868,10 +875,10 @@ fn hunt_ioc_deadline_truncation_never_clean_and_renamed_pe_elf_found_by_hash() {
         &format!("sha256={pe_sha},name=-,persist=-,parent=-"),
         "a1000000000000000000000000000002",
     );
-    assert_eq!((rc, &r_pe["status"], &r_pe["clean"], &r_pe["scan_truncated"]), (0, &json!("ok"), &json!(false), &json!(false)));
-    assert_eq!((&r_pe["hit_count"], &r_pe["hits"][0]["kind"], &r_pe["hits"][0]["sha256"]), (&json!(1), &json!("file_hash"), &json!(pe_sha)));
+    assert_eq!((rc, &r_pe["clean"], &r_pe["hit_count"], &r_pe["hits"][0]["kind"], &r_pe["hits"][0]["sha256"]), (0, &json!(false), &json!(1), &json!("file_hash"), &json!(pe_sha)));
     assert!(r_pe["hits"][0]["location"].as_str().unwrap().ends_with("ledger_cache.blob"));
-    assert_eq!(r_pe["roots_completed"], 3);
+    #[cfg(unix)]
+    assert_eq!((&r_pe["status"], &r_pe["scan_truncated"]), (&json!("partial"), &json!(true)));
 
     // 3. Renamed ELF found by exact SHA-256 via \x7fELF magic probe.
     let (rc, r_elf) = run_signed_hunt(
@@ -894,7 +901,9 @@ fn hunt_ioc_deadline_truncation_never_clean_and_renamed_pe_elf_found_by_hash() {
     assert_eq!(r_name["hits"][0]["kind"], "file_name");
     assert!(r_name["hits"][0]["location"].as_str().unwrap().ends_with("original_tool.exe"));
 
-    // 5. Complete clean scan reports clean=true, scan_truncated=false, status=ok.
+    // 5. Complete clean scan (after removing symlink trap) reports clean=true, scan_truncated=false, status=ok.
+    #[cfg(unix)]
+    let _ = fs::remove_file(ra.join("escape_link"));
     let (rc, r_clean) = run_signed_hunt(
         &sk, &pinned, &id, &mut nonces, &host_full,
         &format!("sha256={},name=-,persist=-,parent=-", "f".repeat(64)),
@@ -904,6 +913,8 @@ fn hunt_ioc_deadline_truncation_never_clean_and_renamed_pe_elf_found_by_hash() {
     assert_eq!(r_clean["status"], "ok");
     assert_eq!(r_clean["clean"], true);
     assert_eq!(r_clean["scan_truncated"], false);
+    assert_eq!(r_clean["skipped_count"], 0);
+    assert_eq!(r_clean["roots_completed"], 3);
     assert_eq!(r_clean["hit_count"], 0);
 
     // 6. Cross-agent refusal (002 envelope sent to 007 -> incarnation_mismatch, HMAC valid).
@@ -1066,9 +1077,9 @@ fn hunt_ioc_variant_wider_persistence_target_negatives_and_chunked_receipt() {
     fs::write(base.join("home/alice/.config/systemd/user/sync.service"), format!("ExecStart=/usr/bin/{marker}\n")).unwrap();
     fs::write(base.join("etc/cron.d/nightly"), format!("* * * * * root /opt/{marker}\n")).unwrap();
 
-    let (linux_entries, scanned, trunc, d_hit) =
-        collect_linux_persistence_in(&base, Instant::now() + Duration::from_secs(5), 128);
-    assert!(!trunc && !d_hit && scanned >= 4);
+    let linux_res = collect_linux_persistence_in(&base, Instant::now() + Duration::from_secs(5), 128);
+    assert!(!linux_res.truncated && !linux_res.deadline_hit && linux_res.scanned >= 4);
+    let linux_entries = linux_res.entries;
 
     // Windows IIS config redaction (zero machineKey/connectionStrings leaked) + Task XML UTF-16.
     let iis_xml = r#"<configuration><connectionStrings><add name="db" connectionString="Password=TOPSECRET_DB"/></connectionStrings>
@@ -1161,6 +1172,7 @@ fn hunt_ioc_variant_wider_persistence_target_negatives_and_chunked_receipt() {
         files_discovered: 120,
         files_scanned: 120,
         files_hashed: 40,
+        files_skipped: 0,
         hits: 1,
         truncated: false,
         deadline_reached: false,

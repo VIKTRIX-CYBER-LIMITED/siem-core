@@ -3,6 +3,7 @@
 pub mod client_keys;
 pub mod envelope;
 pub mod hunt;
+pub mod hunt_walk;
 pub mod inspect;
 pub mod nonce;
 pub mod pinned_keys;
@@ -27,7 +28,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use vindex_ar_win32::{
-    AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceEntry, HuntProcessEntry,
+    AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEntry,
     ProcessModulesSnapshot, ProcessSocket, ProcessTreeSnapshot, TcpOwner,
 };
 
@@ -80,7 +81,7 @@ pub trait EndpointHost {
         &self,
         deadline: Instant,
         max_items: usize,
-    ) -> (Vec<HuntPersistenceEntry>, usize, bool, bool) {
+    ) -> HuntPersistenceResult {
         vindex_ar_win32::collect_hunt_persistence(deadline, max_items)
     }
     fn open_hunt_file(&self, path: &Path) -> Result<File, &'static str> {
