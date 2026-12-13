@@ -12,7 +12,7 @@ next branch is cut when the manager is upgraded.
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| Package | `vindex-agent-4.14.9-7.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
+| Package | `vindex-agent-4.14.9-8.msi` (x86/x64) | `vindex-agent_4.14.9-1_{amd64,arm64}.deb`, `vindex-agent-4.14.9-1.{x86_64,aarch64}.rpm`, `install.sh` | `vindex-agent-4.14.9-1.{arm64,intel64}.pkg` |
 | Enrolment | `INSTALL_CODE=` or install-code page | `install.sh --code` or `vindex-agent enrol` | `vindex-agent enrol` |
 | Telemetry extras | Native Windows `Sysmon` optional feature when present (Win11 / Server 2025), else verified Sysinternals Sysmon with `sysmon-baseline.xml`; `TaskScheduler/Operational` enabled; audit policy for 4698 and 4624/4625, plus 4688 (with command line) when Sysmon is not running | auditd + `50-soc-audit.rules`, audit.log collected | none (unified logs from the agent) |
 | SOC response scripts | `soc-block-ip*`, `soc-hash-file`, `soc-investigate-ip` | `soc-block-ip` | none |
@@ -164,9 +164,18 @@ allowed). The downgrade keeps:
 
 The -4 uninstaller does not know the stored audit values and deletes them without restoring them.
 
-**Manager-pushed upgrades (WPK)** install the upstream Wazuh agent and undo the branding, the
-audit policy step and Sysmon housekeeping. Upgrade with the MSI unless a Vindex WPK is built
-(`packages/wpk`).
+**Manager-pushed upgrades (Vindex WPK over `PUT /agents/upgrade_custom`).** Upstream `CN=Wazuh CA`
+is evicted from `etc/wpk_root.pem`; builds require a Vindex dual-root RSA-4096 CA bundle via
+`VINDEX_WPK_ROOT_PEM` (or committed production roots). Pack, verify, and preflight WPKs with
+`packages/vindex/tools/vindex_wpk.py` (`build`, `verify`, `preflight` enforcing
+`target_base_version <= live_manager_version`). Never use `PUT /agents/upgrade` (Wazuh public repo).
+On Windows, `src/win32/do_upgrade.ps1` snapshots the installed `LocalPackage` MSI to
+`vindex\rollback\last-good.msi` (`SYSTEM`/`Administrators` ACL), enforces a 90 s health gate
+(`vindex\manifest.json`, `VindexSvc` Running, fresh `wazuh-agent.state` `connected`, and Sysmon
+Running when `SysmonInstalledByVindex=1`), rolls back automatically on failure, and emits an
+HKDF-SHA256-authenticated `vindex_update_v: 1` receipt to `active-response\active-responses.log`.
+On Linux, `src/init/pkg_installer.sh` selects `vindex-agent*` packages first and applies the same
+60 s reconnect check, N-1 rollback via `/var/ossec/vindex/rollback/last-good.{deb,rpm}`, and receipt.
 
 ## Hosting in the bucket
 
@@ -229,8 +238,9 @@ agent/latest/install.sh                          (copy of the current release's 
   noise suppression. Every tenant group's `agent.conf` must carry the Sysmon and
   Security channels (see the `acme` group). Linux adds audit.log locally, because both copies are
   identical.
-- **Manager-pushed upgrades (WPK) install the upstream Wazuh agent and undo the branding.** Upgrade
-  by shipping a new Vindex package instead, or build Vindex WPKs (`packages/wpk`).
+- **Manager-pushed upgrades (WPK):** Endpoints on `<= 4.14.9-7` still trust `CN=Wazuh CA` and
+  require one MSI/DEB/RPM upgrade to `>= 4.14.9-8` carrying Vindex's `wpk_root.pem` before receiving
+  Vindex-signed WPKs over `PUT /agents/upgrade_custom`.
 - **Sysmon is never bundled in the MSI** (the Sysinternals licence restricts redistribution). When
   Sysmon is absent, `vindex-endpoint-setup.ps1` prefers the Windows-native `Sysmon` optional
   feature on Windows 11 / Server 2025 when present (`Get-WindowsOptionalFeature` /
@@ -251,7 +261,7 @@ agent/latest/install.sh                          (copy of the current release's 
 - `VINDEX_MANAGER`, `VINDEX_AGENT_GROUP`, `VINDEX_REGISTRATION_SERVER`,
   `VINDEX_REGISTRATION_PORT`, `VINDEX_REGISTRATION_PASSWORD`, `VINDEX_AGENT_NAME`,
   `VINDEX_MANAGER_PORT`, `VINDEX_PROTOCOL`
-- `SYSMON` (`install` | `required` | `skip`), `SYSMON_CONFIG` (`keep` | `replace`), `SYSMON_ZIP`
+- `SYSMON` (`install` | `required` | `skip`), `SYSMON_CONFIG` (`auto` | `keep` | `replace`), `SYSMON_ZIP`
 - `AUDIT_POLICY` (`apply` | `skip`): see below
 - `VINDEX_RECONFIGURE=1`: on an upgrade or re-run, point the existing `ossec.conf` at the given
   manager and ports (see "Upgrading an installed Windows agent")

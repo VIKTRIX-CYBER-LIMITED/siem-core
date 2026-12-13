@@ -24,6 +24,12 @@ UPSTREAM="$(cd "${1:?upstream dir}" && pwd)"
 OUT="$(mkdir -p "${2:?output dir}" && cd "$2" && pwd)"
 VERSION="4.14.9"
 REVISION="1"
+WPK_TOOL="$VINDEX/tools/vindex_wpk.py"
+WPK_ROOT_PEM="${VINDEX_WPK_ROOT_PEM:-$VINDEX/../../etc/wpk_root.pem}"
+python3 "$WPK_TOOL" verify-wpk-roots "$WPK_ROOT_PEM" >/dev/null || {
+    echo "error: invalid Vindex WPK Root CA bundle ($WPK_ROOT_PEM); pass VINDEX_WPK_ROOT_PEM=<path> or install Vindex roots in etc/wpk_root.pem" >&2
+    exit 1
+}
 
 # Verify every upstream package against manifest.json before touching it.
 python3 - "$VINDEX/manifest.json" "$UPSTREAM" <<'EOF'
@@ -41,6 +47,7 @@ EOF
 
 docker run --rm -i \
     -v "$UPSTREAM:/upstream:ro" -v "$VINDEX:/vindex:ro" -v "$OUT:/out" \
+    -v "$WPK_ROOT_PEM:/vindex_wpk_root.pem:ro" \
     -v "$VINDEX/../../src/init/register_configure_agent.sh:/register_configure_agent.sh:ro" \
     -e VERSION="$VERSION" -e REVISION="$REVISION" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     rockylinux:9 bash -s <<'EOS'
@@ -58,6 +65,7 @@ stage_extras() {  # $1 = package root
     install -D -m 0750 /register_configure_agent.sh "$root/var/ossec/vindex/register_configure_agent.sh"
     install -D -m 0640 /vindex/linux/audit/50-soc-audit.rules "$root/var/ossec/vindex/audit/50-soc-audit.rules"
     install -D -m 0750 /vindex/common/active-response/linux/soc-block-ip "$root/var/ossec/active-response/bin/soc-block-ip"
+    install -D -m 0640 /vindex_wpk_root.pem "$root/var/ossec/etc/wpk_root.pem"
     # /etc/systemd/system/wazuh-agent.service stays byte-identical: it is a conffile (a changed
     # copy prompts during migration) and the upstream postinst deletes it in favour of /usr/lib.
     for unit in "$root"/usr/lib/systemd/system/wazuh-agent.service \
@@ -178,6 +186,7 @@ install -D -m 0750 /vindex/linux/vindex-postinstall.sh "$r/var/ossec/vindex/vind
 install -D -m 0750 /register_configure_agent.sh "$r/var/ossec/vindex/register_configure_agent.sh"
 install -D -m 0640 /vindex/linux/audit/50-soc-audit.rules "$r/var/ossec/vindex/audit/50-soc-audit.rules"
 install -D -m 0750 /vindex/common/active-response/linux/soc-block-ip "$r/var/ossec/active-response/bin/soc-block-ip"
+install -D -m 0640 /vindex_wpk_root.pem "$r/var/ossec/etc/wpk_root.pem"
 for u in "$r"/usr/lib/systemd/system/wazuh-agent.service \
          "$r"/var/ossec/packages_files/agent_installation_scripts/src/init/templates/wazuh-agent.service; do
     [ -f "$u" ] && sed -i 's/^Description=Wazuh agent$/Description=Vindex agent/' "$u"

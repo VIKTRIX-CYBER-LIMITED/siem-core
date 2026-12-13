@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
-    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9.7" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
+    <Product Id="*" Name="Vindex Agent" Language="1033" Version="4.14.9.8" Manufacturer="Viktrix Cyber Limited" UpgradeCode="F495AC57-7BDE-4C4B-92D8-DBE40A9AA5A0">
         <Package Description="Vindex Agent connects this device to the Vindex security console: log analysis, file integrity monitoring, intrusion detection, Sysmon telemetry and policy monitoring. Based on the Wazuh agent (GPLv2)." Comments="vindex-agent" InstallerVersion="200" Compressed="yes" />
         <Media Id="1" Cabinet="simple.cab" EmbedCab="yes" CompressionLevel="high" />
 
@@ -28,9 +28,9 @@
         <!-- Vindex: install code from the console (packages/vindex/docs/install-code.md) -->
         <Property Id="INSTALL_CODE" Secure="yes" Hidden="yes"/>
         <Property Id="VINDEX_CODE_VALID" Value="0"/>
-        <!-- Vindex: Sysmon (install | required | skip), existing config (keep | replace), offline Sysmon.zip -->
+        <!-- Vindex: Sysmon (install | required | skip), existing config (auto | keep | replace), offline Sysmon.zip -->
         <Property Id="SYSMON" Secure="yes" Value="install"/>
-        <Property Id="SYSMON_CONFIG" Secure="yes" Value="keep"/>
+        <Property Id="SYSMON_CONFIG" Secure="yes" Value="auto"/>
         <Property Id="SYSMON_ZIP" Secure="yes"/>
         <!-- Vindex: Windows audit policy for process creation, scheduled tasks and logons (apply | skip) -->
         <Property Id="AUDIT_POLICY" Secure="yes" Value="apply"/>
@@ -158,9 +158,9 @@
         <!-- Vindex custom actions. WixQuietExec runs PowerShell without a console window; its output goes to the MSI log. -->
         <CustomAction Id="SetVindexInExecute" Property="VINDEX_IN_EXECUTE" Value="1" />
         <CustomAction Id="VindexDecodeInstallCode" BinaryKey="VindexScripts" VBScriptCall="DecodeInstallCode" Return="check" Execute="immediate" />
-        <CustomAction Id="VindexSetup64Cmd" Property="VindexSetup64" Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode install -InstallDir &quot;[APPLICATIONFOLDER].&quot; -Sysmon &quot;[SYSMON]&quot; -SysmonConfig &quot;[SYSMON_CONFIG]&quot; -SysmonZip &quot;[SYSMON_ZIP]&quot; -AuditPolicy &quot;[AUDIT_POLICY]&quot;" />
+        <CustomAction Id="VindexSetup64Cmd" Property="VindexSetup64" Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode install -InstallDir &quot;[APPLICATIONFOLDER].&quot; -Sysmon &quot;[SYSMON]&quot; -SysmonConfig &quot;[SYSMON_CONFIG]&quot; -SysmonZip &quot;[SYSMON_ZIP]&quot; -AuditPolicy &quot;[AUDIT_POLICY]&quot; -ProductVersion &quot;[ProductVersion]&quot;" />
         <CustomAction Id="VindexSetup64" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Impersonate="no" Return="check" />
-        <CustomAction Id="VindexSetup32Cmd" Property="VindexSetup32" Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode install -InstallDir &quot;[APPLICATIONFOLDER].&quot; -Sysmon &quot;[SYSMON]&quot; -SysmonConfig &quot;[SYSMON_CONFIG]&quot; -SysmonZip &quot;[SYSMON_ZIP]&quot; -AuditPolicy &quot;[AUDIT_POLICY]&quot;" />
+        <CustomAction Id="VindexSetup32Cmd" Property="VindexSetup32" Value="&quot;[SystemFolder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode install -InstallDir &quot;[APPLICATIONFOLDER].&quot; -Sysmon &quot;[SYSMON]&quot; -SysmonConfig &quot;[SYSMON_CONFIG]&quot; -SysmonZip &quot;[SYSMON_ZIP]&quot; -AuditPolicy &quot;[AUDIT_POLICY]&quot; -ProductVersion &quot;[ProductVersion]&quot;" />
         <CustomAction Id="VindexSetup32" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check" />
         <CustomAction Id="VindexRemove64Cmd" Property="VindexRemove64" Value="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]vindex\vindex-endpoint-setup.ps1&quot; -Mode uninstall -InstallDir &quot;[APPLICATIONFOLDER].&quot;" />
         <CustomAction Id="VindexRemove64" BinaryKey="WixCA" DllEntry="WixQuietExec64" Execute="deferred" Impersonate="no" Return="ignore" />

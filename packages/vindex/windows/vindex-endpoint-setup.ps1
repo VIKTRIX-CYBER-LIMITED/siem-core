@@ -7,7 +7,12 @@
 .DESCRIPTION
   Run by the MSI as SYSTEM (deferred, no impersonation) on install, upgrade and uninstall.
 
-  - Sysmon present: leave the customer's config alone unless SysmonConfig is 'replace'.
+  - Sysmon present: with SysmonConfig=auto (default), update sysmon-baseline.xml via -c only when
+    Vindex installed Sysmon (SysmonInstalledByVindex=1) and the baseline SHA-256 changed; customer-
+    installed Sysmon is left alone. 'keep' always leaves existing config alone; 'replace' always
+    applies sysmon-baseline.xml.
+  - Write <install dir>\vindex\manifest.json recording msi_product_version, base_version,
+    sysmon_baseline_sha256 and ownership for WPK post-upgrade health checks.
   - Sysmon absent: prefer the Windows-native Sysmon optional feature on Windows 11 / Server 2025
     when present (Get-WindowsOptionalFeature / Enable-WindowsOptionalFeature -NoRestart), verify
     Microsoft's Authenticode signature on the binary, and apply sysmon-baseline.xml. Otherwise fall
@@ -48,15 +53,18 @@ param(
     # install (default): install Sysmon if absent, warn on failure.
     # required: fail the MSI when Sysmon cannot be installed. skip: do nothing with Sysmon.
     [string]$Sysmon = 'install',
-    # keep (default) leaves an existing Sysmon config; replace applies sysmon-baseline.xml.
-    [string]$SysmonConfig = 'keep',
+    # auto (default): update sysmon-baseline.xml when SysmonInstalledByVindex=1 and hash changed;
+    # keep leaves existing Sysmon config alone; replace always applies sysmon-baseline.xml.
+    [string]$SysmonConfig = 'auto',
     # Local path or UNC path to Sysmon.zip for offline installs (fallback when native feature absent).
     [string]$SysmonZip = '',
     [ValidateRange(1, 4096)]
     [int]$SysmonLogMaxMB = 256,
     # apply (default) turns on the audit subcategories above; skip leaves audit policy alone, with
     # no enable and no restore (for example when a domain GPO manages advanced audit policy).
-    [string]$AuditPolicy = 'apply'
+    [string]$AuditPolicy = 'apply',
+    # MSI ProductVersion passed by WiX (e.g. 4.14.9.8) and recorded in vindex\manifest.json.
+    [string]$ProductVersion = ''
 )
 
 Set-StrictMode -Version Latest
@@ -68,6 +76,9 @@ if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallDir -match '[\x00-\x1f
 }
 if ($SysmonZip -and $SysmonZip -match '[\x00-\x1f]') {
     throw 'SYSMON_ZIP contains invalid control characters.'
+}
+if ($ProductVersion -and $ProductVersion -notmatch '^[0-9]+(\.[0-9]+){1,3}$') {
+    throw "ProductVersion has invalid format: '$ProductVersion'."
 }
 
 # The MSI passes "[APPLICATIONFOLDER]." so the quoted argument never ends in a backslash.
@@ -85,13 +96,13 @@ $PurgeTask = 'Vindex Sysmon archive purge'
 $LegacyPruneTasks = @('Viktrix Sysmon archive prune', 'Vindex Sysmon archive prune')
 
 if ([string]::IsNullOrWhiteSpace($Sysmon)) { $Sysmon = 'install' }
-if ([string]::IsNullOrWhiteSpace($SysmonConfig)) { $SysmonConfig = 'keep' }
+if ([string]::IsNullOrWhiteSpace($SysmonConfig)) { $SysmonConfig = 'auto' }
 if ([string]::IsNullOrWhiteSpace($AuditPolicy)) { $AuditPolicy = 'apply' }
 $Sysmon = $Sysmon.ToLowerInvariant()
 $SysmonConfig = $SysmonConfig.ToLowerInvariant()
 $AuditPolicy = $AuditPolicy.ToLowerInvariant()
 if ($Sysmon -notin @('install', 'required', 'skip')) { throw "SYSMON must be install, required or skip (got '$Sysmon')." }
-if ($SysmonConfig -notin @('keep', 'replace')) { throw "SYSMON_CONFIG must be keep or replace (got '$SysmonConfig')." }
+if ($SysmonConfig -notin @('auto', 'keep', 'replace')) { throw "SYSMON_CONFIG must be auto, keep or replace (got '$SysmonConfig')." }
 if ($AuditPolicy -notin @('apply', 'skip')) { throw "AUDIT_POLICY must be apply or skip (got '$AuditPolicy')." }
 
 New-Item -ItemType Directory -Force -Path $VindexDir | Out-Null
@@ -657,18 +668,59 @@ function Restore-AuditPolicy {
     if ($stored.PSObject.Properties[$CmdLineValue]) { Restore-CmdLineSetting ([int]$stored.$CmdLineValue) }
 }
 
+function Get-BaselineSha256 {
+    if (-not (Test-Path -LiteralPath $Baseline -PathType Leaf)) { return '' }
+    return (Get-FileHash -LiteralPath $Baseline -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Write-VindexManifest {
+    $manifestPath = Join-Path $VindexDir 'manifest.json'
+    $baseVer = ''
+    $verJson = Join-Path $InstallDir 'VERSION.json'
+    if (Test-Path -LiteralPath $verJson -PathType Leaf) {
+        $raw = Get-Content -LiteralPath $verJson -Raw -ErrorAction SilentlyContinue
+        if ($raw -and $raw -match '[''"]version[''"]\s*:\s*[''"]([^''"]+)[''"]') {
+            $baseVer = $Matches[1]
+        }
+    }
+    $state = Get-ItemProperty -Path $StateKey -ErrorAction SilentlyContinue
+    $owned = [bool]($state -and $state.PSObject.Properties['SysmonInstalledByVindex'] -and [int]$state.SysmonInstalledByVindex -eq 1)
+    $obj = [ordered]@{
+        schema                     = 'vindex-agent-manifest/1'
+        msi_product_version        = $ProductVersion
+        base_version               = $baseVer
+        sysmon_baseline_sha256     = (Get-BaselineSha256)
+        sysmon_installed_by_vindex = $owned
+        installed_at_utc           = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }
+    $json = ($obj | ConvertTo-Json -Depth 4) + [Environment]::NewLine
+    $tmp = "$manifestPath.tmp"
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $manifestPath -Force
+    Write-Log "Wrote $manifestPath (msi_product_version=$ProductVersion, base_version=$baseVer, sysmon_owned=$owned)."
+}
+
 function Install-Sysmon {
     if ($Sysmon -eq 'skip') { Write-Log 'SYSMON=skip: Sysmon not touched.'; return }
     if (-not (Test-Path -LiteralPath $Baseline -PathType Leaf)) { throw "Sysmon baseline missing: $Baseline" }
+    $baselineSha = Get-BaselineSha256
     $svc = Get-SysmonService
     if ($svc) {
-        if ($SysmonConfig -eq 'replace') {
+        $state = Get-ItemProperty -Path $StateKey -ErrorAction SilentlyContinue
+        $vindexOwned = [bool]($state -and $state.PSObject.Properties['SysmonInstalledByVindex'] -and [int]$state.SysmonInstalledByVindex -eq 1)
+        $priorSha = if ($state -and $state.PSObject.Properties['SysmonBaselineSha256']) { [string]$state.SysmonBaselineSha256 } else { '' }
+        $shouldUpdate = ($SysmonConfig -eq 'replace') -or ($SysmonConfig -eq 'auto' -and $vindexOwned -and $priorSha -ne $baselineSha)
+        if ($shouldUpdate) {
             $bin = Resolve-InstalledSysmonBinary $svc
             if (-not $bin) { $bin = Get-SysmonBinary }
             Invoke-SignedSysmon -Path $bin -Arguments @('-c', $Baseline) | Out-Null
-            Write-Log "Existing Sysmon ($($svc.Name), $bin) now uses sysmon-baseline.xml."
+            Initialize-RegistryKey $StateKey
+            Set-ItemProperty -Path $StateKey -Name 'SysmonBaselineSha256' -Value $baselineSha
+            Write-Log "Existing Sysmon ($($svc.Name), $bin) updated to sysmon-baseline.xml (SYSMON_CONFIG=$SysmonConfig, sha256=$baselineSha)."
+        } elseif ($SysmonConfig -eq 'auto' -and $vindexOwned) {
+            Write-Log "Vindex-owned Sysmon ($($svc.Name)) baseline already matches sha256=$baselineSha; skipped -c."
         } else {
-            Write-Log "Sysmon already installed ($($svc.Name)); its config is left as is (SYSMON_CONFIG=keep)."
+            Write-Log "Sysmon already installed ($($svc.Name)); its config is left as is (SYSMON_CONFIG=$SysmonConfig, vindexOwned=$vindexOwned)."
         }
     } else {
         if (-not (Install-NativeSysmonIfPresent)) {
@@ -680,6 +732,8 @@ function Install-Sysmon {
             Set-ItemProperty -Path $StateKey -Name 'SysmonBinary' -Value $bin
             Write-Log "Installed Sysmon ($([IO.Path]::GetFileName($bin))) with sysmon-baseline.xml."
         }
+        Initialize-RegistryKey $StateKey
+        Set-ItemProperty -Path $StateKey -Name 'SysmonBaselineSha256' -Value $baselineSha
     }
     Set-SysmonLogLimit
     Register-SysmonArchivePurge
@@ -731,6 +785,7 @@ try {
         try { Install-Sysmon } catch { $sysmonError = $_ }
         try { Enable-TaskSchedulerLog } catch { Write-Log "ERROR: TaskScheduler event log: $($_.Exception.Message) (agent install continues)." }
         try { Install-AuditPolicy -SysmonActive (Test-SysmonActive) } catch { Write-Log "ERROR: audit policy: $($_.Exception.Message) (agent install continues)." }
+        try { Write-VindexManifest } catch { Write-Log "ERROR: vindex manifest: $($_.Exception.Message) (agent install continues)." }
         if ($sysmonError) { throw $sysmonError }
     } else { Uninstall-Vindex }
     exit 0

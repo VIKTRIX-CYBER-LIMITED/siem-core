@@ -15,6 +15,8 @@
 #
 # Optional environment variables:
 #   SKIP_COMPILE=1            Reuse existing <work-dir>/vindex-agent-<ver>-<rev>-win-compiled.zip
+#   VINDEX_REVISION=<n>       Override MSI revision number (default: 8)
+#   VINDEX_WPK_ROOT_PEM=<pem> Path to Vindex WPK Root CA PEM bundle (defaults to etc/wpk_root.pem)
 #   IMAGE_TRUST_CHECKS=1      Trust verification level (1 = warn-only default for -2; 2 = enforce)
 #   VINDEX_CA_NAME=<CN>       Override compiled-in root CA CN (for Viktrix EV cert)
 #   VINDEX_SIGN_PE_HOOK=<cmd> Host executable invoked as `<cmd> <unpacked-src-root>` to sign PEs & .ps1
@@ -31,15 +33,26 @@ WORK="$(mkdir -p "${1:?work dir}" && cd "$1" && pwd)"
 OUT="$(mkdir -p "${2:?output dir}" && cd "$2" && pwd)"
 JOBS="${3:-4}"
 VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$REPO/VERSION.json")"
-REVISION="7"
+REVISION="${VINDEX_REVISION:-8}"
+if [[ ! "$REVISION" =~ ^[0-9]+$ ]]; then
+    echo "error: VINDEX_REVISION must be a non-negative integer (got: $REVISION)" >&2
+    exit 1
+fi
 MSI_PRODUCT_VERSION="${VERSION}.${REVISION}"
 MSI="vindex-agent-${VERSION}-${REVISION}.msi"
 ZIP="vindex-agent-${VERSION}-${REVISION}-win-compiled.zip"
 DEBUG_TAR="vindex-agent-${VERSION}-${REVISION}-win-debug-symbols.tar.xz"
 MANIFEST="vindex-agent-${VERSION}-${REVISION}-checksums.json"
 VERIFY_PY="$HERE/verify_pe_and_msi.py"
+WPK_TOOL="$REPO/packages/vindex/tools/vindex_wpk.py"
+WPK_ROOT_PEM="${VINDEX_WPK_ROOT_PEM:-$REPO/etc/wpk_root.pem}"
 TRUST_CHECKS="${IMAGE_TRUST_CHECKS:-1}"
 TSA_URL="${VINDEX_SIGN_TSA:-http://timestamp.digicert.com}"
+# Fail closed if WPK Root CA bundle is missing, invalid, or still trusts upstream CN=Wazuh CA.
+python3 "$WPK_TOOL" verify-wpk-roots "$WPK_ROOT_PEM" >/dev/null || {
+    echo "error: invalid Vindex WPK Root CA bundle ($WPK_ROOT_PEM); pass VINDEX_WPK_ROOT_PEM=<path> or install Vindex roots in etc/wpk_root.pem" >&2
+    exit 1
+}
 # The checksums manifest names the commit the artefacts were built from, so the
 # tree must be exactly that commit: refuse uncommitted or untracked changes.
 if [[ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]]; then
@@ -66,9 +79,21 @@ mkdir -p "$WORK/tree" "$WORK/debug-stage"
 (cd "$WORK/tree" && unzip -q "$WORK/$ZIP")
 SRC="$WORK/tree/wazuh-local-src"
 # A reused zip (SKIP_COMPILE=1) carries the installer sources of the build that made it.
-# Overwrite the tracked installer sources (WiX, scripts, Vindex assets) with HEAD's, so
-# the MSI holds exactly the commit recorded in the checksums manifest.
-git -C "$REPO" archive HEAD -- src/win32 packages/vindex | tar -x -C "$SRC"
+# Overwrite the tracked installer sources (WiX, scripts, Vindex assets, WPK roots) with HEAD's,
+# then install the validated WPK Root CA bundle and apply any VINDEX_REVISION override.
+git -C "$REPO" archive HEAD -- src/win32 packages/vindex etc/wpk_root.pem | tar -x -C "$SRC"
+install -m 0644 "$WPK_ROOT_PEM" "$SRC/etc/wpk_root.pem"
+python3 - "$SRC/src/win32/wazuh-installer.wxs" "$MSI_PRODUCT_VERSION" <<'PYEOF'
+import re, sys
+from pathlib import Path
+wxs = Path(sys.argv[1])
+ver = sys.argv[2]
+text = wxs.read_text(encoding="utf-8")
+updated, count = re.subn(r'(<Product\b[^>]*\bVersion=")[^"]+(")', rf'\g<1>{ver}\2', text, count=1)
+if count != 1:
+    sys.exit("error: failed to update Product Version in wazuh-installer.wxs")
+wxs.write_text(updated, encoding="utf-8")
+PYEOF
 
 # 3. Snapshot pre-strip PE metadata & stage unstripped debug binaries BEFORE stripping.
 python3 "$VERIFY_PY" pe-snapshot "$SRC" "$WORK/pe-pre-strip.json"

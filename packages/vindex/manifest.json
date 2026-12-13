@@ -2,7 +2,7 @@
   "product": "Vindex Agent",
   "vendor": "Viktrix Cyber Limited",
   "version": "4.14.9",
-  "revision": "7",
+  "revision": "8",
   "manager_compatibility": "Wazuh manager >= 4.14.9 (agents must not be newer than the manager)",
   "source": {
     "repository": "https://github.com/VIKTRIX-CYBER-LIMITED/siem-core",
@@ -40,8 +40,8 @@
     }
   },
   "artifacts": [
-    "vindex-agent-4.14.9-7.msi",
-    "vindex-agent-4.14.9-7-win-debug-symbols.tar.xz",
+    "vindex-agent-4.14.9-8.msi",
+    "vindex-agent-4.14.9-8-win-debug-symbols.tar.xz",
     "vindex-agent_4.14.9-1_amd64.deb",
     "vindex-agent_4.14.9-1_arm64.deb",
     "vindex-agent-4.14.9-1.x86_64.rpm",
