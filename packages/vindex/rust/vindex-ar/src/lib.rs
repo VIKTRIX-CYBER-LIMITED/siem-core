@@ -12,8 +12,8 @@ use envelope::{verify_intent, CompiledAction, OuterEchoes, RawArIntent, Verified
 use nonce::NonceStore;
 use pinned_keys::PinnedKey;
 use receipt::{
-    parse_zone_identifier, sanitize_field, serialize_receipt, ArReceiptBody, AuthenticodeReceipt,
-    ZoneIdentifierReceipt, MAX_ZONE_ADS_BYTES,
+    parse_zone_identifier, sanitize_field, serialize_receipt_parts, ArReceiptBody,
+    AuthenticodeReceipt, ReceiptMeta, ZoneIdentifierReceipt, MAX_ZONE_ADS_BYTES,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -59,8 +59,27 @@ impl EndpointHost for NativeEndpointHost {
 pub struct ExecutionOutcome {
     pub exit_code: i32,
     pub receipt_json: String,
+    pub receipt_lines: Vec<String>,
     pub ok: bool,
     pub error: Option<&'static str>,
+}
+
+fn finish_outcome(
+    exit_code: i32,
+    ok: bool,
+    error: Option<&'static str>,
+    body: ArReceiptBody,
+    hmac_key: Option<&[u8; 32]>,
+) -> ExecutionOutcome {
+    let receipt_lines = serialize_receipt_parts(body, hmac_key);
+    let receipt_json = receipt_lines.join("\n");
+    ExecutionOutcome {
+        exit_code,
+        receipt_json,
+        receipt_lines,
+        ok,
+        error,
+    }
 }
 
 fn opt_str(v: Option<&Value>) -> Option<String> {
@@ -97,37 +116,27 @@ fn refusal_receipt(
     reason: &'static str,
     hmac_key: Option<&[u8; 32]>,
 ) -> ExecutionOutcome {
-    let body = ArReceiptBody {
-        vindex_ar_v: 1,
-        soc_ar: soc_ar.to_string(),
-        ok: false,
-        status: "refused".to_string(),
-        execution_id: sanitize_field(execution_id, 64),
-        agent_id: sanitize_field(agent_id, 16),
-        alert_id: sanitize_field(alert_id, 128),
-        nonce: String::new(),
-        intent_sha256: String::new(),
-        path: None,
-        sha256: None,
-        authenticode: None,
-        zone_identifier: None,
-        dest_ip: None,
-        pid: None,
-        image: None,
-        signature_status: None,
-        signer: None,
-        error: Some(reason.to_string()),
-    };
-    ExecutionOutcome {
-        exit_code: 2,
-        receipt_json: serialize_receipt(body, hmac_key),
-        ok: false,
-        error: Some(reason),
-    }
+    let mut body = ArReceiptBody::base(
+        soc_ar,
+        false,
+        "refused",
+        ReceiptMeta {
+            execution_id: sanitize_field(execution_id, 64),
+            agent_id: sanitize_field(agent_id, 16),
+            alert_id: sanitize_field(alert_id, 128),
+            nonce: String::new(),
+            intent_sha256: String::new(),
+        },
+    );
+    body.error = Some(reason.to_string());
+    finish_outcome(2, false, Some(reason), body, hmac_key)
 }
 
-fn stream_sha256_bounded(file: &mut File) -> Result<String, &'static str> {
-    let deadline = Instant::now() + Duration::from_secs(HASH_TIMEOUT_SECS);
+fn stream_sha256_bounded(
+    file: &mut File,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Result<String, &'static str> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65_536];
     let mut total: u64 = 0;
@@ -140,7 +149,7 @@ fn stream_sha256_bounded(file: &mut File) -> Result<String, &'static str> {
             break;
         }
         total = total.saturating_add(n as u64);
-        if total > MAX_HASH_FILE_BYTES {
+        if total > max_bytes {
             return Err("file_too_large");
         }
         hasher.update(&buf[..n]);
@@ -152,6 +161,27 @@ fn stream_sha256_bounded(file: &mut File) -> Result<String, &'static str> {
         let _ = write!(hex, "{b:02x}");
     }
     Ok(hex)
+}
+
+fn verified_body(
+    verified: &VerifiedIntent,
+    alert_id: &str,
+    soc_ar: &str,
+    ok: bool,
+    status: &str,
+) -> ArReceiptBody {
+    ArReceiptBody::base(
+        soc_ar,
+        ok,
+        status,
+        ReceiptMeta {
+            execution_id: verified.execution_id.clone(),
+            agent_id: verified.agent_id.clone(),
+            alert_id: alert_id.to_string(),
+            nonce: verified.nonce.clone(),
+            intent_sha256: verified.intent_sha256.clone(),
+        },
+    )
 }
 
 fn run_hash_file(
@@ -167,98 +197,45 @@ fn run_hash_file(
         Err(err_code) => {
             let is_refusal = matches!(
                 err_code,
-                "drive_not_fixed" | "reparse_target_mismatch" | "final_path_unavailable" | "path_denied"
+                "drive_not_fixed"
+                    | "reparse_target_mismatch"
+                    | "final_path_unavailable"
+                    | "path_denied"
             );
-            let body = ArReceiptBody {
-                vindex_ar_v: 1,
-                soc_ar: "hash_file".to_string(),
-                ok: false,
-                status: if is_refusal { "refused" } else { "error" }.to_string(),
-                execution_id: verified.execution_id.clone(),
-                agent_id: verified.agent_id.clone(),
-                alert_id: alert_id.to_string(),
-                nonce: verified.nonce.clone(),
-                intent_sha256: verified.intent_sha256.clone(),
-                path: Some(canonical_path.to_string()),
-                sha256: None,
-                authenticode: None,
-                zone_identifier: None,
-                dest_ip: None,
-                pid: None,
-                image: None,
-                signature_status: None,
-                signer: None,
-                error: Some(err_code.to_string()),
-            };
-            return ExecutionOutcome {
-                exit_code: if is_refusal { 2 } else { 1 },
-                receipt_json: serialize_receipt(body, hmac_key),
-                ok: false,
-                error: Some(err_code),
-            };
+            let mut body = verified_body(
+                verified,
+                alert_id,
+                "hash_file",
+                false,
+                if is_refusal { "refused" } else { "error" },
+            );
+            body.path = Some(canonical_path.to_string());
+            body.error = Some(err_code.to_string());
+            return finish_outcome(
+                if is_refusal { 2 } else { 1 },
+                false,
+                Some(err_code),
+                body,
+                hmac_key,
+            );
         }
     };
 
     if !final_path.eq_ignore_ascii_case(canonical_path) {
-        let body = ArReceiptBody {
-            vindex_ar_v: 1,
-            soc_ar: "hash_file".to_string(),
-            ok: false,
-            status: "refused".to_string(),
-            execution_id: verified.execution_id.clone(),
-            agent_id: verified.agent_id.clone(),
-            alert_id: alert_id.to_string(),
-            nonce: verified.nonce.clone(),
-            intent_sha256: verified.intent_sha256.clone(),
-            path: Some(canonical_path.to_string()),
-            sha256: None,
-            authenticode: None,
-            zone_identifier: None,
-            dest_ip: None,
-            pid: None,
-            image: None,
-            signature_status: None,
-            signer: None,
-            error: Some("reparse_target_mismatch".to_string()),
-        };
-        return ExecutionOutcome {
-            exit_code: 2,
-            receipt_json: serialize_receipt(body, hmac_key),
-            ok: false,
-            error: Some("reparse_target_mismatch"),
-        };
+        let mut body = verified_body(verified, alert_id, "hash_file", false, "refused");
+        body.path = Some(canonical_path.to_string());
+        body.error = Some("reparse_target_mismatch".to_string());
+        return finish_outcome(2, false, Some("reparse_target_mismatch"), body, hmac_key);
     }
 
-    let sha256 = match stream_sha256_bounded(&mut file) {
+    let deadline = Instant::now() + Duration::from_secs(HASH_TIMEOUT_SECS);
+    let sha256 = match stream_sha256_bounded(&mut file, MAX_HASH_FILE_BYTES, deadline) {
         Ok(digest) => digest,
         Err(err_code) => {
-            let body = ArReceiptBody {
-                vindex_ar_v: 1,
-                soc_ar: "hash_file".to_string(),
-                ok: false,
-                status: "error".to_string(),
-                execution_id: verified.execution_id.clone(),
-                agent_id: verified.agent_id.clone(),
-                alert_id: alert_id.to_string(),
-                nonce: verified.nonce.clone(),
-                intent_sha256: verified.intent_sha256.clone(),
-                path: Some(canonical_path.to_string()),
-                sha256: None,
-                authenticode: None,
-                zone_identifier: None,
-                dest_ip: None,
-                pid: None,
-                image: None,
-                signature_status: None,
-                signer: None,
-                error: Some(err_code.to_string()),
-            };
-            return ExecutionOutcome {
-                exit_code: 1,
-                receipt_json: serialize_receipt(body, hmac_key),
-                ok: false,
-                error: Some(err_code),
-            };
+            let mut body = verified_body(verified, alert_id, "hash_file", false, "error");
+            body.path = Some(canonical_path.to_string());
+            body.error = Some(err_code.to_string());
+            return finish_outcome(1, false, Some(err_code), body, hmac_key);
         }
     };
 
@@ -268,33 +245,12 @@ fn run_hash_file(
         .read_zone_identifier(&file)
         .and_then(|raw| parse_zone_identifier(&raw));
 
-    let body = ArReceiptBody {
-        vindex_ar_v: 1,
-        soc_ar: "hash_file".to_string(),
-        ok: true,
-        status: "ok".to_string(),
-        execution_id: verified.execution_id.clone(),
-        agent_id: verified.agent_id.clone(),
-        alert_id: alert_id.to_string(),
-        nonce: verified.nonce.clone(),
-        intent_sha256: verified.intent_sha256.clone(),
-        path: Some(canonical_path.to_string()),
-        sha256: Some(sha256),
-        authenticode: Some(AuthenticodeReceipt::from(auth_info)),
-        zone_identifier: zone,
-        dest_ip: None,
-        pid: None,
-        image: None,
-        signature_status: None,
-        signer: None,
-        error: None,
-    };
-    ExecutionOutcome {
-        exit_code: 0,
-        receipt_json: serialize_receipt(body, hmac_key),
-        ok: true,
-        error: None,
-    }
+    let mut body = verified_body(verified, alert_id, "hash_file", true, "ok");
+    body.path = Some(canonical_path.to_string());
+    body.sha256 = Some(sha256);
+    body.authenticode = Some(AuthenticodeReceipt::from(auth_info));
+    body.zone_identifier = zone;
+    finish_outcome(0, true, None, body, hmac_key)
 }
 
 fn run_investigate_ip(
@@ -308,91 +264,25 @@ fn run_investigate_ip(
     match host.lookup_tcp_owner(target_ip) {
         Ok(Some(owner)) => {
             let auth = host.verify_authenticode(&owner.image_path, None);
-            let body = ArReceiptBody {
-                vindex_ar_v: 1,
-                soc_ar: "investigate_ip".to_string(),
-                ok: true,
-                status: "ok".to_string(),
-                execution_id: verified.execution_id.clone(),
-                agent_id: verified.agent_id.clone(),
-                alert_id: alert_id.to_string(),
-                nonce: verified.nonce.clone(),
-                intent_sha256: verified.intent_sha256.clone(),
-                path: None,
-                sha256: None,
-                authenticode: None,
-                zone_identifier: None,
-                dest_ip: Some(dest_ip),
-                pid: Some(owner.pid),
-                image: Some(sanitize_field(&owner.image_path, 512)),
-                signature_status: Some(auth.status.to_string()),
-                signer: Some(sanitize_field(&auth.signer_subject, 512)),
-                error: None,
-            };
-            ExecutionOutcome {
-                exit_code: 0,
-                receipt_json: serialize_receipt(body, hmac_key),
-                ok: true,
-                error: None,
-            }
+            let mut body = verified_body(verified, alert_id, "investigate_ip", true, "ok");
+            body.dest_ip = Some(dest_ip);
+            body.pid = Some(owner.pid);
+            body.image = Some(sanitize_field(&owner.image_path, 512));
+            body.signature_status = Some(auth.status.to_string());
+            body.signer = Some(sanitize_field(&auth.signer_subject, 512));
+            finish_outcome(0, true, None, body, hmac_key)
         }
         Ok(None) => {
-            let body = ArReceiptBody {
-                vindex_ar_v: 1,
-                soc_ar: "investigate_ip".to_string(),
-                ok: false,
-                status: "error".to_string(),
-                execution_id: verified.execution_id.clone(),
-                agent_id: verified.agent_id.clone(),
-                alert_id: alert_id.to_string(),
-                nonce: verified.nonce.clone(),
-                intent_sha256: verified.intent_sha256.clone(),
-                path: None,
-                sha256: None,
-                authenticode: None,
-                zone_identifier: None,
-                dest_ip: Some(dest_ip),
-                pid: None,
-                image: None,
-                signature_status: None,
-                signer: None,
-                error: Some("no_live_conn".to_string()),
-            };
-            ExecutionOutcome {
-                exit_code: 1,
-                receipt_json: serialize_receipt(body, hmac_key),
-                ok: false,
-                error: Some("no_live_conn"),
-            }
+            let mut body = verified_body(verified, alert_id, "investigate_ip", false, "error");
+            body.dest_ip = Some(dest_ip);
+            body.error = Some("no_live_conn".to_string());
+            finish_outcome(1, false, Some("no_live_conn"), body, hmac_key)
         }
         Err(err_code) => {
-            let body = ArReceiptBody {
-                vindex_ar_v: 1,
-                soc_ar: "investigate_ip".to_string(),
-                ok: false,
-                status: "error".to_string(),
-                execution_id: verified.execution_id.clone(),
-                agent_id: verified.agent_id.clone(),
-                alert_id: alert_id.to_string(),
-                nonce: verified.nonce.clone(),
-                intent_sha256: verified.intent_sha256.clone(),
-                path: None,
-                sha256: None,
-                authenticode: None,
-                zone_identifier: None,
-                dest_ip: Some(dest_ip),
-                pid: None,
-                image: None,
-                signature_status: None,
-                signer: None,
-                error: Some(err_code.to_string()),
-            };
-            ExecutionOutcome {
-                exit_code: 1,
-                receipt_json: serialize_receipt(body, hmac_key),
-                ok: false,
-                error: Some(err_code),
-            }
+            let mut body = verified_body(verified, alert_id, "investigate_ip", false, "error");
+            body.dest_ip = Some(dest_ip);
+            body.error = Some(err_code.to_string());
+            finish_outcome(1, false, Some(err_code), body, hmac_key)
         }
     }
 }
@@ -511,39 +401,22 @@ pub fn execute_stdin_line(
     let receipt_key = identity.derive_receipt_key(&verified.enrollment_ref).ok();
 
     if verify_only {
-        let body = ArReceiptBody {
-            vindex_ar_v: 1,
-            soc_ar: verified.action.as_str().to_string(),
-            ok: true,
-            status: "verified".to_string(),
-            execution_id: verified.execution_id.clone(),
-            agent_id: verified.agent_id.clone(),
-            alert_id: echoes.alert_id.clone(),
-            nonce: verified.nonce.clone(),
-            intent_sha256: verified.intent_sha256.clone(),
-            path: match &verified.action {
-                CompiledAction::HashFile { canonical_path } => Some(canonical_path.clone()),
-                CompiledAction::InvestigateIp { .. } => None,
-            },
-            sha256: None,
-            authenticode: None,
-            zone_identifier: None,
-            dest_ip: match &verified.action {
-                CompiledAction::InvestigateIp { target_ip } => Some(target_ip.to_string()),
-                CompiledAction::HashFile { .. } => None,
-            },
-            pid: None,
-            image: None,
-            signature_status: None,
-            signer: None,
-            error: None,
-        };
-        return ExecutionOutcome {
-            exit_code: 0,
-            receipt_json: serialize_receipt(body, receipt_key.as_deref()),
-            ok: true,
-            error: None,
-        };
+        let mut body = verified_body(
+            &verified,
+            &echoes.alert_id,
+            verified.action.as_str(),
+            true,
+            "verified",
+        );
+        match &verified.action {
+            CompiledAction::HashFile { canonical_path } => {
+                body.path = Some(canonical_path.clone());
+            }
+            CompiledAction::InvestigateIp { target_ip } => {
+                body.dest_ip = Some(target_ip.to_string());
+            }
+        }
+        return finish_outcome(0, true, None, body, receipt_key.as_deref());
     }
 
     match &verified.action {

@@ -1,13 +1,20 @@
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use vindex_ar_win32::AuthenticodeInfo;
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const MAX_RECEIPT_BYTES: usize = 16_384;
+pub const MAX_RECEIPT_PART_BYTES: usize = 16_384;
+pub const MAX_RECEIPT_BYTES: usize = MAX_RECEIPT_PART_BYTES;
+pub const MAX_RECEIPT_PARTS: usize = 4;
+pub const MAX_RECEIPT_TOTAL_BYTES: usize = MAX_RECEIPT_PART_BYTES * MAX_RECEIPT_PARTS;
 pub const MAX_ZONE_ADS_BYTES: usize = 4_096;
+pub const MAX_CMDLINE_LEN: usize = 512;
 const MAX_URL_LEN: usize = 512;
+const MAX_CMDLINE_SCAN_BYTES: usize = 2_048;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AuthenticodeReceipt {
@@ -38,6 +45,60 @@ pub struct ZoneIdentifierReceipt {
     pub referrer_url: Option<String>,
 }
 
+/// One loaded module record for `inspect_process_modules` (OCSF 5011).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModuleReceipt {
+    pub path: String,
+    pub name: String,
+    pub base_address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub signature_status: String,
+    pub signature_state_id: u8,
+    pub signer_subject: String,
+    pub issuer: String,
+    pub catalog: bool,
+}
+
+/// One process node record for `inspect_process_tree_sockets` (OCSF 5015).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProcessNodeReceipt {
+    pub pid: u32,
+    pub ppid: u32,
+    pub depth: i8,
+    pub relation: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub create_time_100ns: Option<u64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cmd_line: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user_sid: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub integrity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrity_id: Option<u8>,
+}
+
+/// One live TCP/UDP socket record for `inspect_process_tree_sockets` (OCSF 5012).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SocketReceipt {
+    pub pid: u32,
+    pub protocol: String,
+    pub ip_version: u8,
+    pub local_ip: String,
+    pub local_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+    pub state: String,
+    pub state_id: u8,
+    pub direction_id: u8,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ArReceiptBody {
     pub vindex_ar_v: u8,
@@ -54,6 +115,10 @@ pub struct ArReceiptBody {
     pub nonce: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub intent_sha256: String,
+    pub part_index: u8,
+    pub part_count: u8,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ocsf_class_uids: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,7 +138,72 @@ pub struct ArReceiptBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub create_time_100ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modules: Option<Vec<ModuleReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_modules: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modules_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processes: Option<Vec<ProcessNodeReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processes_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sockets: Option<Vec<SocketReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sockets_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReceiptMeta {
+    pub execution_id: String,
+    pub agent_id: String,
+    pub alert_id: String,
+    pub nonce: String,
+    pub intent_sha256: String,
+}
+
+impl ArReceiptBody {
+    pub fn base(soc_ar: &str, ok: bool, status: &str, meta: ReceiptMeta) -> Self {
+        Self {
+            vindex_ar_v: 1,
+            soc_ar: soc_ar.to_string(),
+            ok,
+            status: status.to_string(),
+            execution_id: meta.execution_id,
+            agent_id: meta.agent_id,
+            alert_id: meta.alert_id,
+            nonce: meta.nonce,
+            intent_sha256: meta.intent_sha256,
+            part_index: 0,
+            part_count: 1,
+            ocsf_class_uids: Vec::new(),
+            path: None,
+            sha256: None,
+            authenticode: None,
+            zone_identifier: None,
+            dest_ip: None,
+            pid: None,
+            image: None,
+            signature_status: None,
+            signer: None,
+            create_time_100ns: None,
+            modules: None,
+            total_modules: None,
+            modules_truncated: None,
+            max_depth: None,
+            processes: None,
+            processes_truncated: None,
+            sockets: None,
+            sockets_truncated: None,
+            error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +212,36 @@ pub struct SignedArReceipt {
     pub body: ArReceiptBody,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_hmac: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ChunkedReceiptPartBody {
+    vindex_ar_v: u8,
+    soc_ar: String,
+    ok: bool,
+    status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    execution_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    agent_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    alert_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    nonce: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    intent_sha256: String,
+    part_index: u8,
+    part_count: u8,
+    payload_sha256: String,
+    payload_chunk_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SignedChunkedReceiptPart {
+    #[serde(flatten)]
+    body: ChunkedReceiptPartBody,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_hmac: Option<String>,
 }
 
 pub fn sanitize_field(raw: &str, max_len: usize) -> String {
@@ -121,7 +281,10 @@ pub fn redact_zone_url(raw: &str) -> Option<String> {
         return None;
     }
     let (prefix, rest) = if let Some(scheme_pos) = without_query.find("://") {
-        (&without_query[..scheme_pos + 3], &without_query[scheme_pos + 3..])
+        (
+            &without_query[..scheme_pos + 3],
+            &without_query[scheme_pos + 3..],
+        )
     } else if let Some(after_slashes) = without_query.strip_prefix("//") {
         ("//", after_slashes)
     } else {
@@ -141,6 +304,110 @@ pub fn redact_zone_url(raw: &str) -> Option<String> {
     } else {
         Some(bounded)
     }
+}
+
+const NEXT_TOKEN_SECRET_FLAGS: &[&str] = &[
+    "-p",
+    "-pw",
+    "-pwd",
+    "-pass",
+    "-password",
+    "--password",
+    "--passwd",
+    "--pass",
+    "--secret",
+    "--token",
+    "--api-key",
+    "--apikey",
+    "--access-key",
+    "--client-secret",
+    "--auth",
+    "-credential",
+    "-apikey",
+    "-token",
+    "-secret",
+    "bearer",
+    "basic",
+    "authorization:",
+];
+
+const INLINE_SECRET_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "api-key",
+    "access_key",
+    "access-key",
+    "client_secret",
+    "client-secret",
+    "connectionstring",
+    "authorization",
+    "bearer",
+    "basic",
+    "sas",
+    "sig",
+    "p",
+];
+
+fn redact_single_token(tok: &str) -> String {
+    let lower = tok.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("ldap://")
+        || lower.starts_with("ldaps://")
+    {
+        if tok.contains('@') || tok.contains('?') || tok.contains('#') {
+            return redact_zone_url(tok).unwrap_or_else(|| "[REDACTED]".to_string());
+        }
+        return tok.to_string();
+    }
+    if let Some(sep_idx) = tok.find(['=', ':']) {
+        let key_part = &tok[..sep_idx];
+        let norm_key = key_part
+            .trim_start_matches(['-', '/', '"', '\''])
+            .to_ascii_lowercase();
+        if INLINE_SECRET_KEYS.contains(&norm_key.as_str()) {
+            let sep = &tok[sep_idx..sep_idx + 1];
+            return format!("{key_part}{sep}[REDACTED]");
+        }
+    }
+    tok.to_string()
+}
+
+/// Redact credential-like command-line arguments (`Authorization:`, `Bearer`, `-p`,
+/// `password=`, secret URL userinfo/query strings) and cap to [`MAX_CMDLINE_LEN`] bytes.
+pub fn redact_cmdline(raw: &str) -> String {
+    let clean = sanitize_field(raw.trim(), MAX_CMDLINE_SCAN_BYTES);
+    if clean.is_empty() {
+        return String::new();
+    }
+    let mut out_tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for tok in clean.split_whitespace() {
+        let lower = tok.trim_matches(['"', '\'']).to_ascii_lowercase();
+        if redact_next {
+            if matches!(lower.as_str(), "bearer" | "basic" | "digest" | "token") {
+                out_tokens.push(tok.to_string());
+                continue;
+            }
+            out_tokens.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if NEXT_TOKEN_SECRET_FLAGS.contains(&lower.as_str()) {
+            out_tokens.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        out_tokens.push(redact_single_token(tok));
+    }
+    sanitize_field(&out_tokens.join(" "), MAX_CMDLINE_LEN)
 }
 
 pub fn parse_zone_identifier(raw: &str) -> Option<ZoneIdentifierReceipt> {
@@ -196,36 +463,189 @@ pub fn parse_zone_identifier(raw: &str) -> Option<ZoneIdentifierReceipt> {
     }
 }
 
-pub fn serialize_receipt(body: ArReceiptBody, hmac_key: Option<&[u8; 32]>) -> String {
-    // Canonical sorted-key compact JSON (matches Python:
-    // json.dumps(body, ensure_ascii=False, separators=(",", ":"), sort_keys=True)).
-    let canonical_val = match serde_json::to_value(&body) {
-        Ok(v) => v,
-        Err(_) => {
-            return r#"{"error":"receipt_encode_failed","ok":false,"soc_ar":"unknown","status":"error","vindex_ar_v":1}"#.to_string();
-        }
-    };
-    let canonical_body = serde_json::to_string(&canonical_val).unwrap_or_else(|_| {
-        r#"{"error":"receipt_encode_failed","ok":false,"soc_ar":"unknown","status":"error","vindex_ar_v":1}"#.to_string()
-    });
-    let receipt_hmac = hmac_key.and_then(|key| {
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn compute_hmac_hex(canonical_body: &str, hmac_key: Option<&[u8; 32]>) -> Option<String> {
+    hmac_key.and_then(|key| {
         let mut mac = HmacSha256::new_from_slice(key).ok()?;
         mac.update(canonical_body.as_bytes());
-        let tag = mac.finalize().into_bytes();
-        let mut hex = String::with_capacity(64);
-        for b in tag {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{b:02x}");
-        }
-        Some(hex)
-    });
-    let signed = SignedArReceipt { body, receipt_hmac };
-    let encoded = serde_json::to_value(&signed)
-        .and_then(|v| serde_json::to_string(&v))
-        .unwrap_or(canonical_body);
-    if encoded.len() > MAX_RECEIPT_BYTES {
-        r#"{"error":"receipt_oversized","ok":false,"soc_ar":"unknown","status":"error","vindex_ar_v":1}"#.to_string()
+        Some(hex_lower(&mac.finalize().into_bytes()))
+    })
+}
+
+fn encode_canonical<T: Serialize>(value: &T) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+}
+
+fn signed_oversized_fallback(body: &ArReceiptBody, hmac_key: Option<&[u8; 32]>) -> String {
+    let mut err_body = ArReceiptBody::base(
+        &body.soc_ar,
+        false,
+        "error",
+        ReceiptMeta {
+            execution_id: body.execution_id.clone(),
+            agent_id: body.agent_id.clone(),
+            alert_id: body.alert_id.clone(),
+            nonce: body.nonce.clone(),
+            intent_sha256: body.intent_sha256.clone(),
+        },
+    );
+    err_body.error = Some("receipt_oversized".to_string());
+    let Some(canonical_body) = encode_canonical(&err_body) else {
+        return r#"{"error":"receipt_oversized","ok":false,"part_count":1,"part_index":0,"soc_ar":"unknown","status":"error","vindex_ar_v":1}"#.to_string();
+    };
+    let receipt_hmac = compute_hmac_hex(&canonical_body, hmac_key);
+    let signed = SignedArReceipt {
+        body: err_body,
+        receipt_hmac,
+    };
+    let encoded = encode_canonical(&signed).unwrap_or(canonical_body);
+    if encoded.len() > MAX_RECEIPT_PART_BYTES {
+        r#"{"error":"receipt_oversized","ok":false,"part_count":1,"part_index":0,"soc_ar":"unknown","status":"error","vindex_ar_v":1}"#.to_string()
     } else {
         encoded
     }
+}
+
+/// Maximum raw canonical JSON payload bytes that fit across `MAX_RECEIPT_PARTS` chunks
+/// for a given envelope header overhead and per-part byte ceiling.
+pub fn max_chunked_payload_bytes(
+    body: &ArReceiptBody,
+    has_hmac: bool,
+    max_part_bytes: usize,
+) -> usize {
+    let probe_body = ChunkedReceiptPartBody {
+        vindex_ar_v: body.vindex_ar_v,
+        soc_ar: body.soc_ar.clone(),
+        ok: body.ok,
+        status: body.status.clone(),
+        execution_id: body.execution_id.clone(),
+        agent_id: body.agent_id.clone(),
+        alert_id: body.alert_id.clone(),
+        nonce: body.nonce.clone(),
+        intent_sha256: body.intent_sha256.clone(),
+        part_index: (MAX_RECEIPT_PARTS - 1) as u8,
+        part_count: MAX_RECEIPT_PARTS as u8,
+        payload_sha256: "0".repeat(64),
+        payload_chunk_b64: String::new(),
+    };
+    let probe_signed = SignedChunkedReceiptPart {
+        body: probe_body,
+        receipt_hmac: if has_hmac {
+            Some("0".repeat(64))
+        } else {
+            None
+        },
+    };
+    let Some(probe_encoded) = encode_canonical(&probe_signed) else {
+        return 0;
+    };
+    let overhead = probe_encoded.len();
+    if overhead + 4 >= max_part_bytes {
+        return 0;
+    }
+    let avail_b64 = max_part_bytes - overhead;
+    let raw_per_part = (avail_b64 / 4) * 3;
+    raw_per_part
+        .saturating_mul(MAX_RECEIPT_PARTS)
+        .min(MAX_RECEIPT_TOTAL_BYTES)
+}
+
+/// Serialize one receipt into `1..=4` HMAC-signed JSON lines, each strictly
+/// `<= max_part_bytes` (capped at `MAX_RECEIPT_PART_BYTES = 16 KiB` and
+/// `MAX_RECEIPT_TOTAL_BYTES = 64 KiB` across `MAX_RECEIPT_PARTS = 4` parts).
+pub fn serialize_receipt_parts_bounded(
+    mut body: ArReceiptBody,
+    hmac_key: Option<&[u8; 32]>,
+    max_part_bytes: usize,
+) -> Vec<String> {
+    let part_cap = max_part_bytes.min(MAX_RECEIPT_PART_BYTES);
+    body.part_index = 0;
+    body.part_count = 1;
+
+    let Some(canonical_body) = encode_canonical(&body) else {
+        return vec![r#"{"error":"receipt_encode_failed","ok":false,"part_count":1,"part_index":0,"soc_ar":"unknown","status":"error","vindex_ar_v":1}"#.to_string()];
+    };
+    let single_hmac = compute_hmac_hex(&canonical_body, hmac_key);
+    let signed = SignedArReceipt {
+        body: body.clone(),
+        receipt_hmac: single_hmac,
+    };
+    let single_encoded = encode_canonical(&signed).unwrap_or_else(|| canonical_body.clone());
+    if single_encoded.len() <= part_cap {
+        return vec![single_encoded];
+    }
+
+    let payload_bytes = canonical_body.as_bytes();
+    let max_raw_total = max_chunked_payload_bytes(&body, hmac_key.is_some(), part_cap);
+    if max_raw_total == 0 || payload_bytes.len() > max_raw_total {
+        return vec![signed_oversized_fallback(&body, hmac_key)];
+    }
+
+    let raw_per_part = max_raw_total / MAX_RECEIPT_PARTS;
+    if raw_per_part == 0 {
+        return vec![signed_oversized_fallback(&body, hmac_key)];
+    }
+    let chunks: Vec<&[u8]> = payload_bytes.chunks(raw_per_part).collect();
+    if chunks.len() < 2 || chunks.len() > MAX_RECEIPT_PARTS {
+        return vec![signed_oversized_fallback(&body, hmac_key)];
+    }
+
+    let payload_sha256 = hex_lower(&Sha256::digest(payload_bytes));
+    let part_count = chunks.len() as u8;
+    let mut lines = Vec::with_capacity(chunks.len());
+    let mut total_wire_bytes: usize = 0;
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let part_body = ChunkedReceiptPartBody {
+            vindex_ar_v: body.vindex_ar_v,
+            soc_ar: body.soc_ar.clone(),
+            ok: body.ok,
+            status: body.status.clone(),
+            execution_id: body.execution_id.clone(),
+            agent_id: body.agent_id.clone(),
+            alert_id: body.alert_id.clone(),
+            nonce: body.nonce.clone(),
+            intent_sha256: body.intent_sha256.clone(),
+            part_index: idx as u8,
+            part_count,
+            payload_sha256: payload_sha256.clone(),
+            payload_chunk_b64: BASE64.encode(chunk),
+        };
+        let Some(part_canonical) = encode_canonical(&part_body) else {
+            return vec![signed_oversized_fallback(&body, hmac_key)];
+        };
+        let part_hmac = compute_hmac_hex(&part_canonical, hmac_key);
+        let part_signed = SignedChunkedReceiptPart {
+            body: part_body,
+            receipt_hmac: part_hmac,
+        };
+        let Some(part_encoded) = encode_canonical(&part_signed) else {
+            return vec![signed_oversized_fallback(&body, hmac_key)];
+        };
+        total_wire_bytes = total_wire_bytes.saturating_add(part_encoded.len());
+        if part_encoded.len() > part_cap || total_wire_bytes > MAX_RECEIPT_TOTAL_BYTES {
+            return vec![signed_oversized_fallback(&body, hmac_key)];
+        }
+        lines.push(part_encoded);
+    }
+
+    lines
+}
+
+pub fn serialize_receipt_parts(body: ArReceiptBody, hmac_key: Option<&[u8; 32]>) -> Vec<String> {
+    serialize_receipt_parts_bounded(body, hmac_key, MAX_RECEIPT_PART_BYTES)
+}
+
+pub fn serialize_receipt(body: ArReceiptBody, hmac_key: Option<&[u8; 32]>) -> String {
+    serialize_receipt_parts(body, hmac_key).join("\n")
 }

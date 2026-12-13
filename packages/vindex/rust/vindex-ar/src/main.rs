@@ -48,15 +48,19 @@ fn default_agent_paths() -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
-fn write_receipt_line(path: &Path, line: &str) {
+fn write_receipt_lines(path: &Path, lines: &[String]) {
     if path == Path::new("-") {
         let mut out = io::stdout().lock();
-        let _ = writeln!(out, "{line}");
+        for line in lines {
+            let _ = writeln!(out, "{line}");
+        }
         let _ = out.flush();
         return;
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{line}");
+        for line in lines {
+            let _ = writeln!(file, "{line}");
+        }
         let _ = file.flush();
     }
 }
@@ -158,9 +162,9 @@ fn main() {
         Ok(line) => line,
         Err(reason) => {
             let line = format!(
-                r#"{{"vindex_ar_v":1,"soc_ar":"unknown","ok":false,"status":"refused","error":"{reason}"}}"#
+                r#"{{"error":"{reason}","ok":false,"part_count":1,"part_index":0,"soc_ar":"unknown","status":"refused","vindex_ar_v":1}}"#
             );
-            write_receipt_line(&cfg.receipt_out_path, &line);
+            write_receipt_lines(&cfg.receipt_out_path, &[line]);
             process::exit(2);
         }
     };
@@ -179,6 +183,6 @@ fn main() {
         cfg.verify_only,
     );
 
-    write_receipt_line(&cfg.receipt_out_path, &outcome.receipt_json);
+    write_receipt_lines(&cfg.receipt_out_path, &outcome.receipt_lines);
     process::exit(outcome.exit_code);
 }
