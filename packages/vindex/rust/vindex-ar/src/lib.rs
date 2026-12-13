@@ -18,7 +18,7 @@ use receipt::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use vindex_ar_win32::{AuthenticodeInfo, TcpOwner};
@@ -30,7 +30,7 @@ pub const MAX_HASH_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap
 /// Runtime boundary for endpoint OS reads (real Win32 in production; fakeable in unit tests).
 pub trait EndpointHost {
     fn open_verified_file(&self, canonical_target: &str) -> Result<(File, String), &'static str>;
-    fn read_zone_identifier(&self, canonical_target: &str) -> Option<String>;
+    fn read_zone_identifier(&self, open_file: &File) -> Option<String>;
     fn verify_authenticode(&self, path: &str, open_handle: Option<&File>) -> AuthenticodeInfo;
     fn lookup_tcp_owner(&self, target_ip: IpAddr) -> Result<Option<TcpOwner>, &'static str>;
 }
@@ -42,14 +42,8 @@ impl EndpointHost for NativeEndpointHost {
         vindex_ar_win32::open_verified_disk_file(canonical_target)
     }
 
-    fn read_zone_identifier(&self, canonical_target: &str) -> Option<String> {
-        let ads_path = format!("{canonical_target}:Zone.Identifier");
-        let file = File::open(&ads_path).ok()?;
-        let mut buf = String::new();
-        file.take(MAX_ZONE_ADS_BYTES as u64)
-            .read_to_string(&mut buf)
-            .ok()?;
-        Some(buf)
+    fn read_zone_identifier(&self, open_file: &File) -> Option<String> {
+        vindex_ar_win32::read_zone_identifier_from_handle(open_file, MAX_ZONE_ADS_BYTES)
     }
 
     fn verify_authenticode(&self, path: &str, open_handle: Option<&File>) -> AuthenticodeInfo {
@@ -268,9 +262,10 @@ fn run_hash_file(
         }
     };
 
+    let _ = file.seek(SeekFrom::Start(0));
     let auth_info = host.verify_authenticode(canonical_path, Some(&file));
     let zone: Option<ZoneIdentifierReceipt> = host
-        .read_zone_identifier(canonical_path)
+        .read_zone_identifier(&file)
         .and_then(|raw| parse_zone_identifier(&raw));
 
     let body = ArReceiptBody {

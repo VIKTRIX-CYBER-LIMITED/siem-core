@@ -6,6 +6,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
@@ -14,8 +16,14 @@ use vindex_ar::client_keys::LocalAgentIdentity;
 use vindex_ar::envelope::{canonical_intent_bytes, RawArIntent};
 use vindex_ar::nonce::{FileNonceStore, MemoryNonceStore};
 use vindex_ar::pinned_keys::PinnedKey;
+use vindex_ar::receipt::{parse_zone_identifier, redact_zone_url, sanitize_field};
+use vindex_ar::target::{
+    validate_hash_file_target, validate_investigate_ip_target, REGISTERED_HASH_IMAGE_ROOTS,
+};
 use vindex_ar::{execute_stdin_line, EndpointHost};
-use vindex_ar_win32::{AuthenticodeInfo, TcpOwner};
+use vindex_ar_win32::{
+    walk_verified_path, AuthenticodeInfo, ComponentFs, HandleMetadata, TcpOwner,
+};
 
 const TENANT_UUID: &str = "00000000-0000-4000-8000-000000000001";
 const MANAGER_ID: &str = "wazuh-primary";
@@ -70,7 +78,7 @@ impl EndpointHost for FakeHost {
         Ok((file, final_p))
     }
 
-    fn read_zone_identifier(&self, _canonical_target: &str) -> Option<String> {
+    fn read_zone_identifier(&self, _open_file: &File) -> Option<String> {
         self.zone_ads.clone()
     }
 
@@ -660,4 +668,334 @@ fn negative_expiry_skew_outer_echo_delete_drive_and_client_keys() {
     let out = execute_stdin_line(&env_nc.to_string(), std::slice::from_ref(&pinned), Ok(&id), &mut nonces, &host_no_conn, NOW_UNIX, false);
     assert_eq!(out.exit_code, 1);
     assert_eq!(out.error, Some("no_live_conn"));
+}
+
+#[derive(Default)]
+struct MockComponentFs {
+    fixed_drive_ok: bool,
+    nodes: BTreeMap<String, HandleMetadata>,
+    opened_log: RefCell<Vec<(String, String, bool)>>,
+}
+
+impl MockComponentFs {
+    fn dir(path: &str, vol: u32) -> HandleMetadata {
+        HandleMetadata {
+            is_disk: true,
+            is_directory: true,
+            is_reparse_point: false,
+            volume_serial: vol,
+            final_dos_path: format!(r"\\?\{path}"),
+        }
+    }
+
+    fn file(path: &str, vol: u32) -> HandleMetadata {
+        HandleMetadata {
+            is_disk: true,
+            is_directory: false,
+            is_reparse_point: false,
+            volume_serial: vol,
+            final_dos_path: format!(r"\\?\{path}"),
+        }
+    }
+}
+
+impl ComponentFs for MockComponentFs {
+    type Handle = String;
+
+    fn check_fixed_drive(&self, _drive_root: &str) -> Result<(), &'static str> {
+        if self.fixed_drive_ok {
+            Ok(())
+        } else {
+            Err("drive_not_fixed")
+        }
+    }
+
+    fn open_root_no_reparse(&self, drive_root: &str) -> Result<Self::Handle, &'static str> {
+        let key = drive_root.to_ascii_lowercase();
+        self.opened_log
+            .borrow_mut()
+            .push(("<root>".to_string(), drive_root.to_string(), false));
+        if self.nodes.contains_key(&key) {
+            Ok(key)
+        } else {
+            Err("open_failed")
+        }
+    }
+
+    fn open_child_relative_no_reparse(
+        &self,
+        parent: &Self::Handle,
+        component: &str,
+        is_leaf: bool,
+    ) -> Result<Self::Handle, &'static str> {
+        self.opened_log
+            .borrow_mut()
+            .push((parent.clone(), component.to_string(), is_leaf));
+        let sep = if parent.ends_with('\\') { "" } else { "\\" };
+        let key = format!("{parent}{sep}{}", component.to_ascii_lowercase());
+        if self.nodes.contains_key(&key) {
+            Ok(key)
+        } else {
+            Err("path_missing")
+        }
+    }
+
+    fn inspect_handle(&self, handle: &Self::Handle) -> Result<HandleMetadata, &'static str> {
+        self.nodes.get(handle).cloned().ok_or("final_path_unavailable")
+    }
+}
+
+#[test]
+fn f1_walk_verified_path_blocks_junctions_root_redirects_volume_hops_and_short_names() {
+    // 1. Clean multi-component local fixed-drive path succeeds step-by-step.
+    let mut fs = MockComponentFs {
+        fixed_drive_ok: true,
+        ..MockComponentFs::default()
+    };
+    fs.nodes.insert(r"c:\".into(), MockComponentFs::dir(r"C:\", 0x1111));
+    fs.nodes.insert(r"c:\users".into(), MockComponentFs::dir(r"C:\Users", 0x1111));
+    fs.nodes.insert(r"c:\users\alice".into(), MockComponentFs::dir(r"C:\Users\alice", 0x1111));
+    fs.nodes.insert(r"c:\users\alice\downloads".into(), MockComponentFs::dir(r"C:\Users\alice\Downloads", 0x1111));
+    fs.nodes.insert(r"c:\users\alice\downloads\sample.exe".into(), MockComponentFs::file(r"C:\Users\alice\Downloads\sample.exe", 0x1111));
+
+    let (hdl, norm) = walk_verified_path(&fs, r"C:\Users\alice\Downloads\sample.exe").unwrap();
+    assert_eq!(hdl, r"c:\users\alice\downloads\sample.exe");
+    assert_eq!(norm, r"C:\Users\alice\Downloads\sample.exe");
+
+    // 2. Intermediate junction to \\attacker\share stops at Downloads BEFORE leaf is ever opened.
+    fs.opened_log.borrow_mut().clear();
+    fs.nodes.insert(
+        r"c:\users\alice\downloads".into(),
+        HandleMetadata {
+            is_disk: true,
+            is_directory: true,
+            is_reparse_point: true,
+            volume_serial: 0,
+            final_dos_path: String::new(),
+        },
+    );
+    let err = walk_verified_path(&fs, r"C:\Users\alice\Downloads\sample.exe").unwrap_err();
+    assert_eq!(err, "reparse_target_mismatch");
+    let opened = fs.opened_log.borrow();
+    assert!(
+        !opened.iter().any(|(_, comp, _)| comp.eq_ignore_ascii_case("sample.exe")),
+        "leaf was opened past a reparse junction: {opened:?}"
+    );
+    drop(opened);
+
+    // 3. Root SUBST / UNC redirect stops immediately at root with zero child opens.
+    fs.opened_log.borrow_mut().clear();
+    fs.nodes.insert(
+        r"c:\".into(),
+        HandleMetadata {
+            is_disk: true,
+            is_directory: true,
+            is_reparse_point: false,
+            volume_serial: 0x1111,
+            final_dos_path: r"\\?\UNC\attacker\share\".to_string(),
+        },
+    );
+    assert_eq!(
+        walk_verified_path(&fs, r"C:\Users\alice\Downloads\sample.exe").unwrap_err(),
+        "reparse_target_mismatch"
+    );
+    assert_eq!(fs.opened_log.borrow().len(), 1);
+
+    // 4. Volume mount point hop (volume serial changes mid-path) stops before leaf.
+    fs.nodes.insert(r"c:\".into(), MockComponentFs::dir(r"C:\", 0x1111));
+    fs.nodes.insert(
+        r"c:\users\alice\downloads".into(),
+        MockComponentFs::dir(r"C:\Users\alice\Downloads", 0x9999),
+    );
+    fs.opened_log.borrow_mut().clear();
+    assert_eq!(
+        walk_verified_path(&fs, r"C:\Users\alice\Downloads\sample.exe").unwrap_err(),
+        "reparse_target_mismatch"
+    );
+    assert!(!fs.opened_log.borrow().iter().any(|(_, c, _)| c == "sample.exe"));
+
+    // 5. 8.3 short-name directory alias (CONFIG~1 -> config) refused BEFORE opening SAM.
+    fs.nodes.insert(r"c:\windows".into(), MockComponentFs::dir(r"C:\Windows", 0x1111));
+    fs.nodes.insert(r"c:\windows\system32".into(), MockComponentFs::dir(r"C:\Windows\System32", 0x1111));
+    fs.nodes.insert(
+        r"c:\windows\system32\config~1".into(),
+        MockComponentFs::dir(r"C:\Windows\System32\config", 0x1111),
+    );
+    fs.nodes.insert(
+        r"c:\windows\system32\config~1\sam".into(),
+        MockComponentFs::file(r"C:\Windows\System32\config\SAM", 0x1111),
+    );
+    fs.opened_log.borrow_mut().clear();
+    assert_eq!(
+        walk_verified_path(&fs, r"C:\Windows\System32\CONFIG~1\SAM").unwrap_err(),
+        "reparse_target_mismatch"
+    );
+    assert!(!fs.opened_log.borrow().iter().any(|(_, c, _)| c.eq_ignore_ascii_case("SAM")));
+
+    // 6. Leaf symlink refused; leaf directory refused; non-fixed drive refused with 0 opens.
+    fs.nodes.insert(r"c:\users\alice\downloads".into(), MockComponentFs::dir(r"C:\Users\alice\Downloads", 0x1111));
+    fs.nodes.insert(
+        r"c:\users\alice\downloads\sample.exe".into(),
+        HandleMetadata {
+            is_disk: true,
+            is_directory: false,
+            is_reparse_point: true,
+            volume_serial: 0,
+            final_dos_path: String::new(),
+        },
+    );
+    assert_eq!(
+        walk_verified_path(&fs, r"C:\Users\alice\Downloads\sample.exe").unwrap_err(),
+        "reparse_target_mismatch"
+    );
+    fs.nodes.insert(
+        r"c:\users\alice\downloads\sample.exe".into(),
+        MockComponentFs::dir(r"C:\Users\alice\Downloads\sample.exe", 0x1111),
+    );
+    assert_eq!(
+        walk_verified_path(&fs, r"C:\Users\alice\Downloads\sample.exe").unwrap_err(),
+        "not_a_file"
+    );
+    fs.fixed_drive_ok = false;
+    fs.opened_log.borrow_mut().clear();
+    assert_eq!(
+        walk_verified_path(&fs, r"C:\Users\alice\Downloads\sample.exe").unwrap_err(),
+        "drive_not_fixed"
+    );
+    assert!(fs.opened_log.borrow().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn f1_ads_read_bound_to_open_handle_ignores_swapped_parent_symlink() {
+    use std::os::unix::fs::symlink;
+    use vindex_ar::NativeEndpointHost;
+
+    let dir = std::env::temp_dir().join(format!("vindex-ar-f1-ads-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let allowed = dir.join("allowed");
+    let elsewhere = dir.join("elsewhere");
+    fs::create_dir_all(&allowed).unwrap();
+    fs::create_dir_all(&elsewhere).unwrap();
+    let sample = allowed.join("sample.exe");
+    fs::write(&sample, b"payload").unwrap();
+    let open_file = File::open(&sample).unwrap();
+
+    // Swap parent directory to symlink pointing to attacker directory holding a fake ADS file.
+    fs::remove_dir_all(&allowed).unwrap();
+    symlink(&elsewhere, &allowed).unwrap();
+    fs::write(
+        elsewhere.join("sample.exe:Zone.Identifier"),
+        b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://evil.invalid/x\r\n",
+    )
+    .unwrap();
+
+    // Handle-bound read never re-resolves the path string.
+    let got = NativeEndpointHost.read_zone_identifier(&open_file);
+    let _ = fs::remove_dir_all(&dir);
+    assert!(got.is_none(), "must not follow swapped parent symlink, got {got:?}");
+}
+
+#[test]
+fn f3_target_policy_matches_shared_golden_vectors() {
+    let raw = include_str!("fixtures/ar_target_policy_vectors.json");
+    let doc: Value = serde_json::from_str(raw).expect("valid golden vector JSON");
+
+    let fixture_roots: Vec<&str> = doc["registered_hash_image_roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(fixture_roots.as_slice(), REGISTERED_HASH_IMAGE_ROOTS);
+
+    for row in doc["hash_file_cases"].as_array().unwrap() {
+        let input = row["input"].as_str().unwrap();
+        let expect = row["expect"].as_str().unwrap();
+        let res = validate_hash_file_target(input);
+        if expect == "ok" {
+            assert!(res.is_ok(), "hash_file expected ok for {input:?}, got {res:?}");
+        } else {
+            let want_err = row["rust_err"].as_str().unwrap();
+            assert_eq!(res.unwrap_err(), want_err, "hash_file input={input:?}");
+        }
+    }
+
+    for row in doc["investigate_ip_cases"].as_array().unwrap() {
+        let input = row["input"].as_str().unwrap();
+        let rust_raw = row["rust_raw"].as_str().unwrap();
+        let res = validate_investigate_ip_target(input);
+        if rust_raw == "ok" {
+            assert!(res.is_ok(), "ip expected ok for {input:?}, got {res:?}");
+        } else {
+            let want_err = row["rust_err"].as_str().unwrap();
+            assert_eq!(res.unwrap_err(), want_err, "ip input={input:?}");
+        }
+        if let Some(canon) = row["python_canonical"].as_str() {
+            assert!(
+                validate_investigate_ip_target(canon).is_ok(),
+                "Rust must accept Python canonical form {canon:?} (from {input:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn f4_f6_f9_receipt_redaction_utf8_truncation_and_byte_bound() {
+    // F4: scheme-less, protocol-relative, backslash, multi-@, and overlong >512B userinfo.
+    assert_eq!(
+        redact_zone_url("user:secret@host/path?token=abc").as_deref(),
+        Some("host/path")
+    );
+    assert_eq!(redact_zone_url("user:secret@host").as_deref(), Some("host"));
+    assert_eq!(
+        redact_zone_url("//user:secret@host/path?token=abc").as_deref(),
+        Some("//host/path")
+    );
+    assert_eq!(
+        redact_zone_url(r"user:secret@host\dir\drop.exe?sas=1").as_deref(),
+        Some(r"host\dir\drop.exe")
+    );
+    assert_eq!(
+        redact_zone_url("https://a@b:secret@cdn.example.invalid:8443/drop.exe#frag").as_deref(),
+        Some("https://cdn.example.invalid:8443/drop.exe")
+    );
+    assert_eq!(
+        redact_zone_url("about:internet").as_deref(),
+        Some("about:internet")
+    );
+    assert_eq!(
+        redact_zone_url("file:///C:/Users/Public/a.exe").as_deref(),
+        Some("file:///C:/Users/Public/a.exe")
+    );
+    assert_eq!(redact_zone_url("?token=secret"), None);
+    assert_eq!(redact_zone_url("user:secret@"), None);
+    assert_eq!(redact_zone_url("https://user:secret@"), None);
+    let long_jwt = format!("https://{}@cdn.example.invalid/drop.exe?sas=1", "s".repeat(520));
+    assert_eq!(
+        redact_zone_url(&long_jwt).as_deref(),
+        Some("https://cdn.example.invalid/drop.exe")
+    );
+
+    // F6: parse_zone_identifier never panics when byte 4096 splits a multi-byte UTF-8 char.
+    let raw_mid_char = format!("a{}", "é".repeat(3000));
+    assert!(parse_zone_identifier(&raw_mid_char).is_none());
+    let raw_valid_prefix = format!(
+        "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=user:secret@cdn.example.invalid/x.exe?tok=1\r\n# {}",
+        "é".repeat(3000)
+    );
+    let parsed = parse_zone_identifier(&raw_valid_prefix).expect("valid prefix parsed");
+    assert_eq!(parsed.zone_id, Some(3));
+    assert_eq!(parsed.host_url.as_deref(), Some("cdn.example.invalid/x.exe"));
+
+    // F9: sanitize_field enforces exact UTF-8 byte ceiling (<= max_len).
+    for max_len in [0usize, 1, 2, 10, 11] {
+        let raw = format!("{}é€🦀", "a".repeat(9));
+        let out = sanitize_field(&raw, max_len);
+        assert!(
+            out.len() <= max_len,
+            "sanitize_field exceeded max_len={max_len}: len={} ({out:?})",
+            out.len()
+        );
+    }
 }

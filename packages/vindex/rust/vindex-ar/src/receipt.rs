@@ -87,49 +87,69 @@ pub struct SignedArReceipt {
 pub fn sanitize_field(raw: &str, max_len: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_len));
     for ch in raw.chars() {
-        if out.len() >= max_len {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_len {
             break;
         }
-        if !ch.is_control() {
-            out.push(ch);
-        }
+        out.push(ch);
     }
     out
+}
+
+fn strip_authority_userinfo(rest: &str) -> (&str, &str) {
+    let (authority, tail) = match rest.find(['/', '\\']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let host_only = authority.rsplit('@').next().unwrap_or(authority);
+    (host_only, tail)
 }
 
 /// Strip URL userinfo (`user:pass@`) and query/fragment tokens from `Zone.Identifier` URLs
 /// to avoid exfiltrating bearer tokens or signed download SAS secrets in telemetry.
 pub fn redact_zone_url(raw: &str) -> Option<String> {
-    let clean = sanitize_field(raw.trim(), MAX_URL_LEN);
+    // Strip control characters up to the ADS cap BEFORE redacting so an overlong
+    // userinfo token (> MAX_URL_LEN) cannot push `@` past the truncation cutoff.
+    let clean = sanitize_field(raw.trim(), MAX_ZONE_ADS_BYTES);
     if clean.is_empty() {
         return None;
     }
     let without_query = clean.split(['?', '#']).next().unwrap_or("");
-    if let Some(scheme_pos) = without_query.find("://") {
-        let scheme = &without_query[..scheme_pos + 3];
-        let rest = &without_query[scheme_pos + 3..];
-        let (authority, tail) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        let host_only = authority.rsplit('@').next().unwrap_or(authority);
-        let mut rebuilt = String::with_capacity(scheme.len() + host_only.len() + tail.len());
-        rebuilt.push_str(scheme);
-        rebuilt.push_str(host_only);
-        rebuilt.push_str(tail);
-        if rebuilt.is_empty() {
-            None
-        } else {
-            Some(rebuilt)
-        }
+    if without_query.is_empty() {
+        return None;
+    }
+    let (prefix, rest) = if let Some(scheme_pos) = without_query.find("://") {
+        (&without_query[..scheme_pos + 3], &without_query[scheme_pos + 3..])
+    } else if let Some(after_slashes) = without_query.strip_prefix("//") {
+        ("//", after_slashes)
     } else {
-        Some(without_query.to_string())
+        ("", without_query)
+    };
+    let (host_only, tail) = strip_authority_userinfo(rest);
+    if host_only.is_empty() && tail.is_empty() {
+        return None;
+    }
+    let mut rebuilt = String::with_capacity(prefix.len() + host_only.len() + tail.len());
+    rebuilt.push_str(prefix);
+    rebuilt.push_str(host_only);
+    rebuilt.push_str(tail);
+    let bounded = sanitize_field(&rebuilt, MAX_URL_LEN);
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(bounded)
     }
 }
 
 pub fn parse_zone_identifier(raw: &str) -> Option<ZoneIdentifierReceipt> {
     let bounded = if raw.len() > MAX_ZONE_ADS_BYTES {
-        &raw[..MAX_ZONE_ADS_BYTES]
+        let mut end = MAX_ZONE_ADS_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
     } else {
         raw
     };
