@@ -8,8 +8,24 @@ pub const MAX_HUNT_TARGET_LEN: usize = 512;
 pub const MAX_HUNT_TOKEN_LEN: usize = 64;
 pub const MAX_HUNT_EXTRA_ROOTS: usize = 4;
 pub const MAX_HUNT_ROOT_LEN: usize = 180;
+pub const MAX_PERSISTENCE_TARGET_LEN: usize = 64;
+pub const MAX_IIS_TARGET_LEN: usize = 64;
 pub const MIN_TREE_MAX_DEPTH: u8 = 1;
 pub const MAX_TREE_MAX_DEPTH: u8 = 4;
+pub const MIN_IIS_MAX_SITES: u8 = 1;
+pub const MAX_IIS_MAX_SITES: u8 = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InventoryPersistenceTarget {
+    pub scope: vindex_ar_win32::PersistenceScopeKind,
+    pub include_microsoft_signed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InspectIisTarget {
+    pub include_signed_modules: bool,
+    pub max_sites: u8,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HuntQuery {
@@ -467,5 +483,97 @@ pub fn validate_hunt_ioc_target(raw: &str) -> Result<HuntQuery, &'static str> {
         persist,
         parent,
         extra_roots,
+    })
+}
+
+fn parse_strict_flag01(raw: &str) -> Result<bool, &'static str> {
+    match raw {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err("invalid_flag"),
+    }
+}
+
+/// Strictly validate canonical `inventory_persistence` target:
+/// `scope=<all|tasks|services|autoruns|wmi|defender>,include_microsoft_signed=<0|1>`
+pub fn validate_inventory_persistence_target(
+    raw: &str,
+) -> Result<InventoryPersistenceTarget, &'static str> {
+    if raw.is_empty() {
+        return Err("missing_target");
+    }
+    if raw.len() > MAX_PERSISTENCE_TARGET_LEN {
+        return Err("target_oversized");
+    }
+    if raw != raw.trim() {
+        return Err("non_canonical_target");
+    }
+    let Some((left, right)) = raw.split_once(',') else {
+        return Err("invalid_target");
+    };
+    if right.contains(',') {
+        return Err("invalid_target");
+    }
+    let Some(scope_raw) = left.strip_prefix("scope=") else {
+        return Err("invalid_target");
+    };
+    let Some(flag_raw) = right.strip_prefix("include_microsoft_signed=") else {
+        return Err("invalid_target");
+    };
+    let scope = match scope_raw {
+        "all" => vindex_ar_win32::PersistenceScopeKind::All,
+        "tasks" => vindex_ar_win32::PersistenceScopeKind::Tasks,
+        "services" => vindex_ar_win32::PersistenceScopeKind::Services,
+        "autoruns" => vindex_ar_win32::PersistenceScopeKind::Autoruns,
+        "wmi" => vindex_ar_win32::PersistenceScopeKind::Wmi,
+        "defender" => vindex_ar_win32::PersistenceScopeKind::Defender,
+        _ => return Err("invalid_persistence_scope"),
+    };
+    let include_microsoft_signed = parse_strict_flag01(flag_raw)?;
+    Ok(InventoryPersistenceTarget {
+        scope,
+        include_microsoft_signed,
+    })
+}
+
+/// Strictly validate canonical `inspect_iis_and_httpsys` target:
+/// `include_signed_modules=<0|1>,max_sites=<1..32>`
+pub fn validate_inspect_iis_target(raw: &str) -> Result<InspectIisTarget, &'static str> {
+    if raw.is_empty() {
+        return Err("missing_target");
+    }
+    if raw.len() > MAX_IIS_TARGET_LEN {
+        return Err("target_oversized");
+    }
+    if raw != raw.trim() {
+        return Err("non_canonical_target");
+    }
+    let Some((left, right)) = raw.split_once(',') else {
+        return Err("invalid_target");
+    };
+    if right.contains(',') {
+        return Err("invalid_target");
+    }
+    let Some(flag_raw) = left.strip_prefix("include_signed_modules=") else {
+        return Err("invalid_target");
+    };
+    let Some(sites_raw) = right.strip_prefix("max_sites=") else {
+        return Err("invalid_target");
+    };
+    let include_signed_modules = parse_strict_flag01(flag_raw)?;
+    if sites_raw.is_empty()
+        || sites_raw.len() > 2
+        || sites_raw.starts_with('0')
+        || !sites_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid_max_sites");
+    }
+    let max_sites = sites_raw.parse::<u8>().map_err(|_| "invalid_max_sites")?;
+    if !(MIN_IIS_MAX_SITES..=MAX_IIS_MAX_SITES).contains(&max_sites) {
+        return Err("invalid_max_sites");
+    }
+    Ok(InspectIisTarget {
+        include_signed_modules,
+        max_sites,
     })
 }

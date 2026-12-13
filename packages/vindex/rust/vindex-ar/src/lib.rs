@@ -4,18 +4,22 @@ pub mod client_keys;
 pub mod envelope;
 pub mod hunt;
 pub mod hunt_walk;
+pub mod iis;
 pub mod inspect;
 pub mod nonce;
 pub mod pinned_keys;
+pub mod posture;
 pub mod receipt;
 pub mod target;
 
 use client_keys::LocalAgentIdentity;
 use envelope::{verify_intent, CompiledAction, OuterEchoes, RawArIntent, VerifiedIntent};
 use hunt::{run_hunt_ioc, HuntLimits};
+use iis::run_inspect_iis_and_httpsys;
 use inspect::{run_inspect_process_modules, run_inspect_process_tree_sockets};
 use nonce::NonceStore;
 use pinned_keys::PinnedKey;
+use posture::run_inventory_persistence;
 use receipt::{
     parse_zone_identifier, sanitize_field, serialize_receipt_parts, ArReceiptBody,
     AuthenticodeReceipt, ReceiptMeta, ZoneIdentifierReceipt, MAX_ZONE_ADS_BYTES,
@@ -29,7 +33,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use vindex_ar_win32::{
     AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEntry,
-    ProcessModulesSnapshot, ProcessSocket, ProcessTreeSnapshot, TcpOwner,
+    IisHttpSysSnapshot, PersistenceInventorySnapshot, PersistenceScopeKind, ProcessModulesSnapshot,
+    ProcessSocket, ProcessTreeSnapshot, TcpOwner,
 };
 
 pub const MAX_STDIN_BYTES: usize = 65_536;
@@ -86,6 +91,20 @@ pub trait EndpointHost {
     }
     fn open_hunt_file(&self, path: &Path) -> Result<File, &'static str> {
         vindex_ar_win32::open_hunt_file(path)
+    }
+    fn collect_persistence_inventory(
+        &self,
+        scope: PersistenceScopeKind,
+        deadline: Instant,
+    ) -> Result<PersistenceInventorySnapshot, &'static str> {
+        vindex_ar_win32::collect_persistence_inventory(scope, deadline)
+    }
+    fn collect_iis_and_httpsys(
+        &self,
+        max_sites: u8,
+        deadline: Instant,
+    ) -> Result<IisHttpSysSnapshot, &'static str> {
+        vindex_ar_win32::collect_iis_and_httpsys(max_sites, deadline)
     }
 }
 
@@ -438,6 +457,8 @@ pub fn execute_stdin_line(
         "inspect_process_modules" => "inspect_process_modules",
         "inspect_process_tree_sockets" => "inspect_process_tree_sockets",
         "hunt_ioc" => "hunt_ioc",
+        "inventory_persistence" => "inventory_persistence",
+        "inspect_iis_and_httpsys" => "inspect_iis_and_httpsys",
         _ => "unknown",
     };
 
@@ -513,6 +534,16 @@ pub fn execute_stdin_line(
             CompiledAction::HuntIoc(_) => {
                 body.ocsf_class_uids = vec![6007];
             }
+            CompiledAction::InventoryPersistence(t) => {
+                body.ocsf_class_uids = vec![5010, 5016, 5022, 205005, 5002];
+                body.scope = Some(t.scope.as_str().to_string());
+                body.include_microsoft_signed = Some(t.include_microsoft_signed);
+            }
+            CompiledAction::InspectIisAndHttpSys(t) => {
+                body.ocsf_class_uids = vec![5002, 5011, 5012];
+                body.include_signed_modules = Some(t.include_signed_modules);
+                body.max_sites = Some(t.max_sites);
+            }
         }
         return finish_outcome(0, true, None, body, receipt_key.as_deref());
     }
@@ -557,6 +588,20 @@ pub fn execute_stdin_line(
             &verified,
             &echoes.alert_id,
             query,
+            host,
+            receipt_key.as_deref(),
+        ),
+        CompiledAction::InventoryPersistence(target) => run_inventory_persistence(
+            &verified,
+            &echoes.alert_id,
+            *target,
+            host,
+            receipt_key.as_deref(),
+        ),
+        CompiledAction::InspectIisAndHttpSys(target) => run_inspect_iis_and_httpsys(
+            &verified,
+            &echoes.alert_id,
+            *target,
             host,
             receipt_key.as_deref(),
         ),

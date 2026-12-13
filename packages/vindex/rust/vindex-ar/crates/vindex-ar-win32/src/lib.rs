@@ -10,11 +10,17 @@ mod file_walk;
 mod harden;
 mod hunt_os;
 mod network;
+mod posture_types;
 mod process;
 #[cfg(windows)]
 mod util;
 #[cfg(windows)]
 mod win_hunt;
+#[cfg(windows)]
+mod win_posture;
+#[cfg(windows)]
+mod win_wmi;
+mod xml_allowlist;
 
 pub use authenticode::{verify_authenticode, AuthenticodeInfo};
 pub use file_walk::{
@@ -44,8 +50,38 @@ pub use network::{
     list_sockets_for_pids, lookup_tcp_owner, map_tcp_state_ocsf, ntohs_u32, ProcessSocket,
     TcpOwner,
 };
+pub use posture_types::{
+    expand_known_win_env, extract_windows_binary_path, is_microsoft_signed_valid, is_unc_path,
+    map_signature_state_id, AutorunEntry, BinaryIdentity, DefenderStateSnapshot,
+    HttpSysSslBindingEntry, HttpSysUrlAclEntry, IisAppPoolEntry, IisHttpSysSnapshot,
+    IisModuleEntry, IisSiteEntry, PersistenceInventorySnapshot, PersistenceScopeKind,
+    ScheduledTaskEntry, ServiceEntry, WmiSubscriptionEntry,
+};
 pub use process::{
     enumerate_process_modules, is_protected_process_name, map_integrity_rid, resolve_process_tree,
     snapshot_process_tree, LoadedModule, ProcessModulesSnapshot, ProcessSnapshotEntry,
     ProcessTreeNode, ProcessTreeSnapshot,
 };
+pub use xml_allowlist::{
+    parse_iis_application_host_xml, parse_iis_site_web_config_xml, parse_scheduled_task_xml,
+    ParsedIisConfig, ParsedIisModule, ParsedTaskXml,
+};
+
+#[cfg(windows)]
+pub use win_posture::{collect_iis_and_httpsys, collect_persistence_inventory};
+
+#[cfg(not(windows))]
+pub fn collect_persistence_inventory(
+    _scope: PersistenceScopeKind,
+    _deadline: std::time::Instant,
+) -> Result<PersistenceInventorySnapshot, &'static str> {
+    Err("windows_only_action")
+}
+
+#[cfg(not(windows))]
+pub fn collect_iis_and_httpsys(
+    _max_sites: u8,
+    _deadline: std::time::Instant,
+) -> Result<IisHttpSysSnapshot, &'static str> {
+    Err("windows_only_action")
+}

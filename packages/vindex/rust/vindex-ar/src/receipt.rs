@@ -1,3 +1,11 @@
+use crate::iis::{
+    HttpSysSslBindingReceipt, HttpSysUrlAclReceipt, IisAppPoolReceipt, IisModuleReceipt,
+    IisSiteReceipt,
+};
+use crate::posture::{
+    AutorunReceipt, DefenderStateReceipt, ScheduledTaskReceipt, ServiceReceipt,
+    WmiSubscriptionReceipt,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
@@ -216,6 +224,44 @@ pub struct ArReceiptBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hits: Option<Vec<HuntHitReceipt>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_microsoft_signed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<Vec<ScheduledTaskReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<ServiceReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autoruns: Option<Vec<AutorunReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wmi_subscriptions: Option<Vec<WmiSubscriptionReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defender: Option<DefenderStateReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wmi_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_signed_modules: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sites: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iis_installed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iis_modules: Option<Vec<IisModuleReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_pools: Option<Vec<IisAppPoolReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sites: Option<Vec<IisSiteReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_acls: Option<Vec<HttpSysUrlAclReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssl_bindings: Option<Vec<HttpSysSslBindingReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listeners: Option<Vec<SocketReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posture_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -278,6 +324,25 @@ impl ArReceiptBody {
             scanned_files: None,
             hashed_files: None,
             hits: None,
+            scope: None,
+            include_microsoft_signed: None,
+            tasks: None,
+            services: None,
+            autoruns: None,
+            wmi_subscriptions: None,
+            defender: None,
+            wmi_error: None,
+            include_signed_modules: None,
+            max_sites: None,
+            iis_installed: None,
+            config_error: None,
+            iis_modules: None,
+            app_pools: None,
+            sites: None,
+            url_acls: None,
+            ssl_bindings: None,
+            listeners: None,
+            posture_truncated: None,
             error: None,
         }
     }
@@ -389,6 +454,12 @@ const NEXT_TOKEN_SECRET_FLAGS: &[&str] = &[
     "-pwd",
     "-pass",
     "-password",
+    "/p",
+    "/pw",
+    "/pwd",
+    "/pass",
+    "/password",
+    "/rp",
     "--password",
     "--passwd",
     "--pass",
