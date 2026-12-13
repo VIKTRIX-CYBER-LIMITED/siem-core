@@ -544,11 +544,11 @@ fn is_sensitive_key_name(norm_key: &str) -> bool {
 
 fn looks_like_standalone_secret(tok: &str) -> bool {
     let trimmed = tok.trim_matches(['"', '\'', ';', ',']);
-    if trimmed.len() >= 20
-        && (trimmed.starts_with("AKIA") || trimmed.starts_with("ASIA"))
-        && trimmed[..20]
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    if (trimmed.starts_with("AKIA") || trimmed.starts_with("ASIA"))
+        && trimmed
+            .as_bytes()
+            .get(..20)
+            .is_some_and(|p| p.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
     {
         return true;
     }

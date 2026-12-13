@@ -22,7 +22,7 @@ use vindex_ar_win32::{
     AutorunEntry, BinaryIdentity, DefenderStateSnapshot, ScheduledTaskEntry, ServiceEntry,
 };
 
-pub const PERSISTENCE_DEADLINE_SECS: u64 = 35;
+pub const PERSISTENCE_DEADLINE_SECS: u64 = 30;
 pub const MAX_POSTURE_HASH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ENRICHED_BINARIES: usize = 640;
 const MAX_TASKS_RETURNED: usize = 128;

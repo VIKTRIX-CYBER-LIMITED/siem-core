@@ -11,7 +11,9 @@ use vindex_ar::nonce::FileNonceStore;
 use vindex_ar::pinned_keys::{compiled_pinned_keys, PinnedKey};
 use vindex_ar::{execute_stdin_line, NativeEndpointHost, MAX_STDIN_BYTES};
 
-const HARD_WATCHDOG_SECS: u64 = 25;
+// Must remain strictly greater than every action's soft deadline
+// (`PERSISTENCE_DEADLINE_SECS = 30`, `HUNT_DEADLINE_SECS = 20`) and below Wazuh execd's 60s timeout.
+const HARD_WATCHDOG_SECS: u64 = 45;
 
 fn arm_watchdog() {
     let _ = thread::Builder::new()

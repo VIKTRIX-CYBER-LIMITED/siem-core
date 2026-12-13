@@ -270,9 +270,17 @@ pub fn extract_windows_binary_path(raw: &str, system_root: &str) -> Option<Strin
     let sr = system_root.trim_end_matches('\\');
     let normalized = if let Some(rest) = candidate.strip_prefix(r"\??\") {
         rest.to_string()
-    } else if candidate.len() >= 12 && candidate[..12].eq_ignore_ascii_case(r"\SystemRoot\") {
+    } else if candidate
+        .as_bytes()
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"\SystemRoot\"))
+    {
         format!(r"{sr}\{}", &candidate[12..])
-    } else if candidate.len() >= 9 && candidate[..9].eq_ignore_ascii_case(r"System32\") {
+    } else if candidate
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"System32\"))
+    {
         format!(r"{sr}\{candidate}")
     } else if !candidate.contains('\\') && !candidate.contains('/') && !candidate.contains(':') {
         let lower = candidate.to_ascii_lowercase();
