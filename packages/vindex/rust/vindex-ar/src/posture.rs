@@ -543,8 +543,12 @@ fn build_autorun_receipts(
     (out, truncated)
 }
 
-fn build_defender_receipt(def: DefenderStateSnapshot) -> DefenderStateReceipt {
-    let clean_vec = |items: Vec<String>| -> Vec<String> {
+fn build_defender_receipt(def: DefenderStateSnapshot) -> (DefenderStateReceipt, bool) {
+    let mut capped = false;
+    let mut clean_vec = |items: Vec<String>| -> Vec<String> {
+        if items.len() > 64 {
+            capped = true;
+        }
         items
             .into_iter()
             .take(64)
@@ -552,7 +556,7 @@ fn build_defender_receipt(def: DefenderStateSnapshot) -> DefenderStateReceipt {
             .filter(|s| !s.is_empty())
             .collect()
     };
-    DefenderStateReceipt {
+    let receipt = DefenderStateReceipt {
         present: def.present,
         access_denied: def.access_denied,
         realtime_disabled: def.realtime_disabled,
@@ -565,7 +569,8 @@ fn build_defender_receipt(def: DefenderStateSnapshot) -> DefenderStateReceipt {
         exclusion_processes: clean_vec(def.exclusion_processes),
         exclusion_extensions: clean_vec(def.exclusion_extensions),
         exclusion_ips: clean_vec(def.exclusion_ips),
-    }
+    };
+    (receipt, capped)
 }
 
 pub(crate) fn canonical_body_len(body: &ArReceiptBody) -> usize {
@@ -576,70 +581,57 @@ pub(crate) fn canonical_body_len(body: &ArReceiptBody) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+fn mark_posture_trimmed(body: &mut ArReceiptBody) {
+    body.posture_truncated = Some(true);
+    body.status = "partial".to_string();
+    let scopes = body.skipped_scopes.get_or_insert_with(Vec::new);
+    if scopes.len() < 32 && !scopes.iter().any(|s| s == "budget_trimmed") {
+        scopes.push("budget_trimmed".to_string());
+    }
+}
+
+fn pop_defender_exclusion(def: &mut DefenderStateReceipt) -> bool {
+    for list in [
+        &mut def.exclusion_paths,
+        &mut def.exclusion_processes,
+        &mut def.exclusion_extensions,
+        &mut def.exclusion_ips,
+    ] {
+        if list.pop().is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 fn trim_persistence_to_budget(body: &mut ArReceiptBody, has_hmac: bool) {
     let budget = max_chunked_payload_bytes(body, has_hmac, MAX_RECEIPT_PART_BYTES);
     if budget == 0 {
+        mark_posture_trimmed(body);
         return;
     }
     while canonical_body_len(body) > budget {
         let svcs_len = body.services.as_ref().map_or(0, Vec::len);
         let tasks_len = body.tasks.as_ref().map_or(0, Vec::len);
         let autos_len = body.autoruns.as_ref().map_or(0, Vec::len);
-        let mut popped = false;
         // Proportional trimming above floor=8 so neither tasks nor services starve the other.
-        if svcs_len > 8 && svcs_len >= tasks_len && svcs_len >= autos_len {
-            if let Some(svcs) = body.services.as_mut() {
-                svcs.pop();
-                popped = true;
-            }
+        let popped = if svcs_len > 8 && svcs_len >= tasks_len && svcs_len >= autos_len {
+            body.services.as_mut().and_then(Vec::pop).is_some()
         } else if tasks_len > 8 && tasks_len >= autos_len {
-            if let Some(tasks) = body.tasks.as_mut() {
-                tasks.pop();
-                popped = true;
-            }
+            body.tasks.as_mut().and_then(Vec::pop).is_some()
         } else if autos_len > 8 {
-            if let Some(autos) = body.autoruns.as_mut() {
-                autos.pop();
-                popped = true;
-            }
-        }
-        if !popped {
-            if let Some(svcs) = body.services.as_mut() {
-                if !svcs.is_empty() {
-                    svcs.pop();
-                    popped = true;
-                }
-            }
-        }
-        if !popped {
-            if let Some(tasks) = body.tasks.as_mut() {
-                if !tasks.is_empty() {
-                    tasks.pop();
-                    popped = true;
-                }
-            }
-        }
-        if !popped {
-            if let Some(autos) = body.autoruns.as_mut() {
-                if !autos.is_empty() {
-                    autos.pop();
-                    popped = true;
-                }
-            }
-        }
-        if !popped {
-            if let Some(wmi) = body.wmi_subscriptions.as_mut() {
-                if !wmi.is_empty() {
-                    wmi.pop();
-                    popped = true;
-                }
-            }
-        }
+            body.autoruns.as_mut().and_then(Vec::pop).is_some()
+        } else {
+            body.services.as_mut().and_then(Vec::pop).is_some()
+                || body.tasks.as_mut().and_then(Vec::pop).is_some()
+                || body.autoruns.as_mut().and_then(Vec::pop).is_some()
+                || body.wmi_subscriptions.as_mut().and_then(Vec::pop).is_some()
+                || body.defender.as_mut().is_some_and(pop_defender_exclusion)
+        };
+        mark_posture_trimmed(body);
         if !popped {
             break;
         }
-        body.posture_truncated = Some(true);
-        body.status = "partial".to_string();
     }
 }
 
@@ -699,19 +691,35 @@ pub fn run_inventory_persistence(
     let wmi_trunc = wmi.len() > MAX_WMI_RETURNED;
     wmi.truncate(MAX_WMI_RETURNED);
 
-    let defender = snap.defender.map(build_defender_receipt);
-    let skipped_scopes: Vec<String> = snap
+    let (defender, def_trunc) = match snap.defender.map(build_defender_receipt) {
+        Some((d, c)) => (Some(d), c),
+        None => (None, false),
+    };
+    let mut skipped_scopes: Vec<String> = snap
         .skipped_scopes
         .into_iter()
         .take(32)
         .map(|s| sanitize_field(&s, 96))
         .collect();
+    for (flag, marker) in [
+        (tasks_trunc, "tasks_cap"),
+        (svcs_trunc, "services_cap"),
+        (autos_trunc, "autoruns_cap"),
+        (wmi_trunc, "wmi_cap"),
+        (def_trunc, "defender_exclusions_cap"),
+        (enricher.truncated, "enricher_cap"),
+    ] {
+        if flag && skipped_scopes.len() < 32 && !skipped_scopes.iter().any(|s| s == marker) {
+            skipped_scopes.push(marker.to_string());
+        }
+    }
     let truncated = snap.truncated
         || enricher.truncated
         || tasks_trunc
         || svcs_trunc
         || autos_trunc
-        || wmi_trunc;
+        || wmi_trunc
+        || def_trunc;
     let partial = truncated || !skipped_scopes.is_empty() || snap.wmi_error.is_some();
 
     let mut body = verified_body(
@@ -768,9 +776,7 @@ mod posture_tests {
             }
             Err("file_not_found")
         }
-        fn read_zone_identifier(&self, _open_file: &File) -> Option<String> {
-            None
-        }
+        fn read_zone_identifier(&self, _open_file: &File) -> Option<String> { None }
         fn verify_authenticode(&self, path: &str, _open_handle: Option<&File>) -> AuthenticodeInfo {
             let lower = path.to_ascii_lowercase();
             if lower.contains("svchost.exe") || lower.contains(r"\windows\system32\drivers\") {
@@ -781,44 +787,14 @@ mod posture_tests {
                     catalog: true,
                 }
             } else {
-                AuthenticodeInfo {
-                    status: "NotSigned",
-                    signer_subject: String::new(),
-                    issuer: String::new(),
-                    catalog: false,
-                }
+                AuthenticodeInfo { status: "NotSigned", signer_subject: String::new(), issuer: String::new(), catalog: false }
             }
         }
-        fn lookup_tcp_owner(&self, _target_ip: IpAddr) -> Result<Option<TcpOwner>, &'static str> {
-            Err("unused")
-        }
-        fn enumerate_process_modules(
-            &self,
-            _pid: u32,
-            _create_time_100ns: u64,
-        ) -> Result<ProcessModulesSnapshot, &'static str> {
-            Err("unused")
-        }
-        fn snapshot_process_tree(
-            &self,
-            _pid: u32,
-            _max_depth: u8,
-            _max_procs: usize,
-        ) -> Result<ProcessTreeSnapshot, &'static str> {
-            Err("unused")
-        }
-        fn list_sockets_for_pids(
-            &self,
-            _pids: &[u32],
-            _max_sockets: usize,
-        ) -> Result<(Vec<ProcessSocket>, bool), &'static str> {
-            Err("unused")
-        }
-        fn collect_persistence_inventory(
-            &self,
-            _scope: PersistenceScopeKind,
-            _deadline: Instant,
-        ) -> Result<PersistenceInventorySnapshot, &'static str> {
+        fn lookup_tcp_owner(&self, _: IpAddr) -> Result<Option<TcpOwner>, &'static str> { Err("unused") }
+        fn enumerate_process_modules(&self, _: u32, _: u64) -> Result<ProcessModulesSnapshot, &'static str> { Err("unused") }
+        fn snapshot_process_tree(&self, _: u32, _: u8, _: usize) -> Result<ProcessTreeSnapshot, &'static str> { Err("unused") }
+        fn list_sockets_for_pids(&self, _: &[u32], _: usize) -> Result<(Vec<ProcessSocket>, bool), &'static str> { Err("unused") }
+        fn collect_persistence_inventory(&self, _: PersistenceScopeKind, _: Instant) -> Result<PersistenceInventorySnapshot, &'static str> {
             Ok(self.persistence.clone())
         }
     }
@@ -1160,5 +1136,35 @@ mod posture_tests {
         assert!(out_svcs[0]["service_dll_binary"]["sha256"].as_str().unwrap().len() == 64);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn n6_defender_exclusion_cap_and_oversize_trim_mark_partial() {
+        let long_path = format!(r"C:\excl\{}", "x".repeat(220));
+        let def = DefenderStateSnapshot {
+            present: true,
+            exclusion_paths: (0..66).map(|i| format!("{long_path}_{i:02}")).collect(),
+            exclusion_processes: (0..64).map(|i| format!("{long_path}_p{i:02}.exe")).collect(),
+            exclusion_extensions: (0..64).map(|i| format!(".ext{i:02}_{}", "e".repeat(200))).collect(),
+            exclusion_ips: (0..64).map(|i| format!("10.0.{}.{}/32_{}", i / 256, i % 256, "i".repeat(180))).collect(),
+            ..Default::default()
+        };
+        let host = FakePostureHost {
+            persistence: PersistenceInventorySnapshot { defender: Some(def), ..Default::default() },
+            open_calls: Cell::new(0),
+            sample_file: None,
+        };
+        let target = InventoryPersistenceTarget { scope: PersistenceScopeKind::Defender, include_microsoft_signed: false };
+        let verified = fake_verified(CompiledAction::InventoryPersistence(target), "scope=defender,include_microsoft_signed=0");
+        let out = run_inventory_persistence(&verified, "alert-def-n6", target, &host, Some(&[0x11u8; 32]));
+        assert!(out.ok && out.receipt_lines.len() <= 4);
+        let raw: Vec<u8> = out.receipt_lines.iter().flat_map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            BASE64.decode(v["payload_chunk_b64"].as_str().unwrap()).unwrap()
+        }).collect();
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!((&body["status"], &body["posture_truncated"]), (&serde_json::json!("partial"), &serde_json::json!(true)));
+        let skips: Vec<&str> = body["skipped_scopes"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(skips.contains(&"defender_exclusions_cap") && skips.contains(&"budget_trimmed"), "skips={skips:?}");
     }
 }

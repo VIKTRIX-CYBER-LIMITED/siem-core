@@ -841,7 +841,11 @@ mod imp {
         let Ok(entries) = fs::read_dir("/proc") else {
             return Err("proc_read_failed");
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                truncated = true;
+                continue;
+            };
             let fname = entry.file_name().to_string_lossy().into_owned();
             let Ok(pid) = fname.parse::<u32>() else {
                 continue;

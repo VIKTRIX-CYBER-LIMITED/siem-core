@@ -767,6 +767,7 @@ fn mark_body_chunk_truncated(body: &mut ArReceiptBody) {
 fn trim_hunt_to_chunk_budget(body: &mut ArReceiptBody, has_hmac: bool) {
     let budget = max_chunked_payload_bytes(body, has_hmac, MAX_RECEIPT_PART_BYTES);
     if budget == 0 {
+        mark_body_chunk_truncated(body);
         return;
     }
     while canonical_body_len(body) > budget {
@@ -791,6 +792,7 @@ fn trim_hunt_to_chunk_budget(body: &mut ArReceiptBody, has_hmac: bool) {
                 continue;
             }
         }
+        mark_body_chunk_truncated(body);
         break;
     }
 }
@@ -984,17 +986,16 @@ mod r_hunt1_engine_tests {
         assert!(v_lock["skipped_scopes"].as_array().unwrap().iter().any(|s| s.as_str().unwrap_or("").contains("locked_target.exe")));
 
         // 3) F1 symlink/junction loop + oversize file (>max_hash_bytes) + per-root cap -> all partial, clean=false.
-        let r_loop = base.join("loop_root");
-        fs::create_dir_all(&r_loop).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&r_loop, r_loop.join("self_loop")).unwrap();
-        let h_loop = TestHost {
-            disc: HuntDiscoveryResult { roots: vec![HuntRootSpec { path: r_loop, priority: 1 }], total_discovered: 1, ..Default::default() },
-            pers: HuntPersistenceResult::default(), limits: HuntLimits::default(), locked_name: None,
-        };
-        let v_loop = run_q(&h_loop, q_hash.clone());
         #[cfg(unix)]
         {
+            let r_loop = base.join("loop_root");
+            fs::create_dir_all(&r_loop).unwrap();
+            std::os::unix::fs::symlink(&r_loop, r_loop.join("self_loop")).unwrap();
+            let h_loop = TestHost {
+                disc: HuntDiscoveryResult { roots: vec![HuntRootSpec { path: r_loop, priority: 1 }], total_discovered: 1, ..Default::default() },
+                pers: HuntPersistenceResult::default(), limits: HuntLimits::default(), locked_name: None,
+            };
+            let v_loop = run_q(&h_loop, q_hash.clone());
             assert_eq!((&v_loop["status"], &v_loop["clean"]), (&serde_json::json!("partial"), &serde_json::json!(false)));
             assert!(v_loop["truncation_reasons"].as_array().unwrap().iter().any(|r| r == "reparse_skipped"));
             assert!(v_loop["skipped_scopes"].as_array().unwrap().iter().any(|s| s.as_str().unwrap_or("").contains("self_loop")));
