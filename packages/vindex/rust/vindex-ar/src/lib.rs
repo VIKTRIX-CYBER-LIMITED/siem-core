@@ -2,6 +2,7 @@
 
 pub mod client_keys;
 pub mod envelope;
+pub mod inspect;
 pub mod nonce;
 pub mod pinned_keys;
 pub mod receipt;
@@ -9,6 +10,7 @@ pub mod target;
 
 use client_keys::LocalAgentIdentity;
 use envelope::{verify_intent, CompiledAction, OuterEchoes, RawArIntent, VerifiedIntent};
+use inspect::{run_inspect_process_modules, run_inspect_process_tree_sockets};
 use nonce::NonceStore;
 use pinned_keys::PinnedKey;
 use receipt::{
@@ -21,7 +23,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
-use vindex_ar_win32::{AuthenticodeInfo, TcpOwner};
+use vindex_ar_win32::{
+    AuthenticodeInfo, ProcessModulesSnapshot, ProcessSocket, ProcessTreeSnapshot, TcpOwner,
+};
 
 pub const MAX_STDIN_BYTES: usize = 65_536;
 pub const HASH_TIMEOUT_SECS: u64 = 15;
@@ -33,6 +37,22 @@ pub trait EndpointHost {
     fn read_zone_identifier(&self, open_file: &File) -> Option<String>;
     fn verify_authenticode(&self, path: &str, open_handle: Option<&File>) -> AuthenticodeInfo;
     fn lookup_tcp_owner(&self, target_ip: IpAddr) -> Result<Option<TcpOwner>, &'static str>;
+    fn enumerate_process_modules(
+        &self,
+        pid: u32,
+        create_time_100ns: u64,
+    ) -> Result<ProcessModulesSnapshot, &'static str>;
+    fn snapshot_process_tree(
+        &self,
+        pid: u32,
+        max_depth: u8,
+        max_procs: usize,
+    ) -> Result<ProcessTreeSnapshot, &'static str>;
+    fn list_sockets_for_pids(
+        &self,
+        pids: &[u32],
+        max_sockets: usize,
+    ) -> Result<(Vec<ProcessSocket>, bool), &'static str>;
 }
 
 pub struct NativeEndpointHost;
@@ -53,6 +73,31 @@ impl EndpointHost for NativeEndpointHost {
     fn lookup_tcp_owner(&self, target_ip: IpAddr) -> Result<Option<TcpOwner>, &'static str> {
         vindex_ar_win32::lookup_tcp_owner(target_ip)
     }
+
+    fn enumerate_process_modules(
+        &self,
+        pid: u32,
+        create_time_100ns: u64,
+    ) -> Result<ProcessModulesSnapshot, &'static str> {
+        vindex_ar_win32::enumerate_process_modules(pid, create_time_100ns)
+    }
+
+    fn snapshot_process_tree(
+        &self,
+        pid: u32,
+        max_depth: u8,
+        max_procs: usize,
+    ) -> Result<ProcessTreeSnapshot, &'static str> {
+        vindex_ar_win32::snapshot_process_tree(pid, max_depth, max_procs)
+    }
+
+    fn list_sockets_for_pids(
+        &self,
+        pids: &[u32],
+        max_sockets: usize,
+    ) -> Result<(Vec<ProcessSocket>, bool), &'static str> {
+        vindex_ar_win32::list_sockets_for_pids(pids, max_sockets)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +109,7 @@ pub struct ExecutionOutcome {
     pub error: Option<&'static str>,
 }
 
-fn finish_outcome(
+pub(crate) fn finish_outcome(
     exit_code: i32,
     ok: bool,
     error: Option<&'static str>,
@@ -132,7 +177,7 @@ fn refusal_receipt(
     finish_outcome(2, false, Some(reason), body, hmac_key)
 }
 
-fn stream_sha256_bounded(
+pub(crate) fn stream_sha256_bounded(
     file: &mut File,
     max_bytes: u64,
     deadline: Instant,
@@ -163,7 +208,7 @@ fn stream_sha256_bounded(
     Ok(hex)
 }
 
-fn verified_body(
+pub(crate) fn verified_body(
     verified: &VerifiedIntent,
     alert_id: &str,
     soc_ar: &str,
@@ -356,6 +401,8 @@ pub fn execute_stdin_line(
     let action_hint = match raw_intent.action.as_str() {
         "hash_file" => "hash_file",
         "investigate_ip" => "investigate_ip",
+        "inspect_process_modules" => "inspect_process_modules",
+        "inspect_process_tree_sockets" => "inspect_process_tree_sockets",
         _ => "unknown",
     };
 
@@ -415,6 +462,19 @@ pub fn execute_stdin_line(
             CompiledAction::InvestigateIp { target_ip } => {
                 body.dest_ip = Some(target_ip.to_string());
             }
+            CompiledAction::InspectProcessModules {
+                pid,
+                create_time_100ns,
+            } => {
+                body.ocsf_class_uids = vec![5011];
+                body.pid = Some(*pid);
+                body.create_time_100ns = Some(*create_time_100ns);
+            }
+            CompiledAction::InspectProcessTreeSockets { pid, max_depth } => {
+                body.ocsf_class_uids = vec![5015, 5012];
+                body.pid = Some(*pid);
+                body.max_depth = Some(*max_depth);
+            }
         }
         return finish_outcome(0, true, None, body, receipt_key.as_deref());
     }
@@ -434,5 +494,26 @@ pub fn execute_stdin_line(
             host,
             receipt_key.as_deref(),
         ),
+        CompiledAction::InspectProcessModules {
+            pid,
+            create_time_100ns,
+        } => run_inspect_process_modules(
+            &verified,
+            &echoes.alert_id,
+            *pid,
+            *create_time_100ns,
+            host,
+            receipt_key.as_deref(),
+        ),
+        CompiledAction::InspectProcessTreeSockets { pid, max_depth } => {
+            run_inspect_process_tree_sockets(
+                &verified,
+                &echoes.alert_id,
+                *pid,
+                *max_depth,
+                host,
+                receipt_key.as_deref(),
+            )
+        }
     }
 }

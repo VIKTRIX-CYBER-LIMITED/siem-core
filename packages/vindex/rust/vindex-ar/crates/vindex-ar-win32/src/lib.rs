@@ -20,4 +20,12 @@ pub use file_walk::{
     HandleMetadata,
 };
 pub use harden::harden_process;
-pub use network::{lookup_tcp_owner, TcpOwner};
+pub use network::{
+    list_sockets_for_pids, lookup_tcp_owner, map_tcp_state_ocsf, ntohs_u32, ProcessSocket,
+    TcpOwner,
+};
+pub use process::{
+    enumerate_process_modules, is_protected_process_name, map_integrity_rid, resolve_process_tree,
+    snapshot_process_tree, LoadedModule, ProcessModulesSnapshot, ProcessSnapshotEntry,
+    ProcessTreeNode, ProcessTreeSnapshot,
+};

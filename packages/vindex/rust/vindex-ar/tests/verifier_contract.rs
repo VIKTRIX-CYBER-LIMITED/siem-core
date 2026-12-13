@@ -89,6 +89,31 @@ impl EndpointHost for FakeHost {
     fn lookup_tcp_owner(&self, _target_ip: IpAddr) -> Result<Option<TcpOwner>, &'static str> {
         self.tcp_owner.clone()
     }
+
+    fn enumerate_process_modules(
+        &self,
+        _pid: u32,
+        _create_time_100ns: u64,
+    ) -> Result<vindex_ar_win32::ProcessModulesSnapshot, &'static str> {
+        Err("windows_only_action")
+    }
+
+    fn snapshot_process_tree(
+        &self,
+        _pid: u32,
+        _max_depth: u8,
+        _max_procs: usize,
+    ) -> Result<vindex_ar_win32::ProcessTreeSnapshot, &'static str> {
+        Err("windows_only_action")
+    }
+
+    fn list_sockets_for_pids(
+        &self,
+        _pids: &[u32],
+        _max_sockets: usize,
+    ) -> Result<(Vec<vindex_ar_win32::ProcessSocket>, bool), &'static str> {
+        Err("windows_only_action")
+    }
 }
 
 fn test_keypair(seed_byte: u8) -> (SigningKey, PinnedKey) {

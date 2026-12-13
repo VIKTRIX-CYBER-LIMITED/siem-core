@@ -1,7 +1,10 @@
 use crate::client_keys::LocalAgentIdentity;
 use crate::nonce::{replay_digest, NonceStore};
 use crate::pinned_keys::{ct_str_eq, lookup_pinned_key, PinnedKey};
-use crate::target::{validate_hash_file_target, validate_investigate_ip_target};
+use crate::target::{
+    validate_hash_file_target, validate_inspect_process_modules_target,
+    validate_inspect_process_tree_sockets_target, validate_investigate_ip_target,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -15,12 +18,15 @@ pub const MAX_DIAGNOSTIC_INTENT_TTL_SECONDS: i64 = 300;
 pub const MAX_CLOCK_SKEW_SECONDS: i64 = 60;
 pub const NONCE_RETENTION_GRACE_SECONDS: i64 = 300;
 
-/// Closed compiled action set for lab v0 (`hash_file`, `investigate_ip`).
+/// Closed compiled read-only action set (`hash_file`, `investigate_ip`,
+/// `inspect_process_modules`, `inspect_process_tree_sockets`).
 /// Zero shell interpreters, zero dynamic/arbitrary queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompiledAction {
     HashFile { canonical_path: String },
     InvestigateIp { target_ip: IpAddr },
+    InspectProcessModules { pid: u32, create_time_100ns: u64 },
+    InspectProcessTreeSockets { pid: u32, max_depth: u8 },
 }
 
 impl CompiledAction {
@@ -28,6 +34,8 @@ impl CompiledAction {
         match self {
             Self::HashFile { .. } => "hash_file",
             Self::InvestigateIp { .. } => "investigate_ip",
+            Self::InspectProcessModules { .. } => "inspect_process_modules",
+            Self::InspectProcessTreeSockets { .. } => "inspect_process_tree_sockets",
         }
     }
 }
@@ -259,6 +267,17 @@ pub fn verify_intent(
         "investigate_ip" => {
             let ip = validate_investigate_ip_target(&raw.target)?;
             CompiledAction::InvestigateIp { target_ip: ip }
+        }
+        "inspect_process_modules" => {
+            let (pid, create_time_100ns) = validate_inspect_process_modules_target(&raw.target)?;
+            CompiledAction::InspectProcessModules {
+                pid,
+                create_time_100ns,
+            }
+        }
+        "inspect_process_tree_sockets" => {
+            let (pid, max_depth) = validate_inspect_process_tree_sockets_target(&raw.target)?;
+            CompiledAction::InspectProcessTreeSockets { pid, max_depth }
         }
         _ => return Err("unsupported_action"),
     };

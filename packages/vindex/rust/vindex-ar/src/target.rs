@@ -2,6 +2,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const MAX_HASH_TARGET_LEN: usize = 512;
 pub const MAX_IP_TARGET_LEN: usize = 39;
+pub const MAX_MODULES_TARGET_LEN: usize = 64;
+pub const MAX_TREE_TARGET_LEN: usize = 32;
+pub const MIN_TREE_MAX_DEPTH: u8 = 1;
+pub const MAX_TREE_MAX_DEPTH: u8 = 4;
 
 /// Exact 12 registered Windows image roots mirroring `core/provenance_claims.py`,
 /// `core/catalogues/safety_s0.toml` (`ar_hash_identity_roots`, `security_tool_services`),
@@ -188,4 +192,94 @@ pub fn validate_investigate_ip_target(raw: &str) -> Result<IpAddr, &'static str>
         return Err("reserved_ip_denied");
     }
     Ok(IpAddr::V6(addr))
+}
+
+fn parse_strict_pos_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || raw.len() > 10
+        || raw.starts_with('0')
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let val = raw.parse::<u32>().ok()?;
+    if val == 0 {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn parse_strict_pos_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || raw.len() > 20
+        || raw.starts_with('0')
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let val = raw.parse::<u64>().ok()?;
+    if val == 0 {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+/// Strictly validate canonical `inspect_process_modules` target:
+/// `pid=<u32>,create_time_100ns=<u64>` (both positive, canonical decimal, no leading zeros).
+pub fn validate_inspect_process_modules_target(raw: &str) -> Result<(u32, u64), &'static str> {
+    if raw.is_empty() {
+        return Err("missing_target");
+    }
+    if raw.len() > MAX_MODULES_TARGET_LEN {
+        return Err("target_oversized");
+    }
+    let Some((left, right)) = raw.split_once(',') else {
+        return Err("invalid_target");
+    };
+    if right.contains(',') {
+        return Err("invalid_target");
+    }
+    let Some(pid_raw) = left.strip_prefix("pid=") else {
+        return Err("invalid_target");
+    };
+    let Some(ct_raw) = right.strip_prefix("create_time_100ns=") else {
+        return Err("invalid_target");
+    };
+    let pid = parse_strict_pos_u32(pid_raw).ok_or("invalid_pid")?;
+    let create_time_100ns = parse_strict_pos_u64(ct_raw).ok_or("invalid_create_time")?;
+    Ok((pid, create_time_100ns))
+}
+
+/// Strictly validate canonical `inspect_process_tree_sockets` target:
+/// `pid=<u32>,max_depth=<1..=4>` (positive PID, depth strictly in 1..=4).
+pub fn validate_inspect_process_tree_sockets_target(raw: &str) -> Result<(u32, u8), &'static str> {
+    if raw.is_empty() {
+        return Err("missing_target");
+    }
+    if raw.len() > MAX_TREE_TARGET_LEN {
+        return Err("target_oversized");
+    }
+    let Some((left, right)) = raw.split_once(',') else {
+        return Err("invalid_target");
+    };
+    if right.contains(',') {
+        return Err("invalid_target");
+    }
+    let Some(pid_raw) = left.strip_prefix("pid=") else {
+        return Err("invalid_target");
+    };
+    let Some(depth_raw) = right.strip_prefix("max_depth=") else {
+        return Err("invalid_target");
+    };
+    let pid = parse_strict_pos_u32(pid_raw).ok_or("invalid_pid")?;
+    if depth_raw.len() != 1 || !depth_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid_max_depth");
+    }
+    let max_depth = depth_raw.parse::<u8>().map_err(|_| "invalid_max_depth")?;
+    if !(MIN_TREE_MAX_DEPTH..=MAX_TREE_MAX_DEPTH).contains(&max_depth) {
+        return Err("invalid_max_depth");
+    }
+    Ok((pid, max_depth))
 }
