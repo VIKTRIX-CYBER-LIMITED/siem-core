@@ -18,7 +18,7 @@ use crate::target::InspectIisTarget;
 use crate::{finish_outcome, verified_body, EndpointHost, ExecutionOutcome};
 use serde::Serialize;
 use std::time::{Duration, Instant};
-use vindex_ar_win32::IisModuleEntry;
+use vindex_ar_win32::{is_iis_file_backed_kind, IisModuleEntry, IIS_KIND_BIN_DLL};
 
 pub const IIS_DEADLINE_SECS: u64 = 15;
 const MAX_IIS_MODULES_RETURNED: usize = 128;
@@ -85,17 +85,14 @@ fn build_iis_module_receipts(
 ) -> (Vec<IisModuleReceipt>, bool) {
     let mut out = Vec::new();
     for entry in entries {
-        let is_file_backed = matches!(
-            entry.kind.as_str(),
-            "native_module" | "isapi_filter" | "handler" | "bin_dll"
-        );
+        let is_file_backed = is_iis_file_backed_kind(&entry.kind);
         let bin = if is_file_backed {
             enricher.enrich(entry.binary, &entry.path_or_type)
         } else {
             entry.binary.map(binary_from_snapshot)
         };
         let skip_ms = !include_signed
-            && entry.kind != "bin_dll"
+            && entry.kind != IIS_KIND_BIN_DLL
             && binary_is_ms_valid(&bin)
             && bin
                 .as_ref()
@@ -116,7 +113,9 @@ fn build_iis_module_receipts(
     out.sort_by_key(|m| {
         let tier = if m.binary.is_some() && !binary_is_valid(&m.binary) {
             0u8
-        } else if m.kind == "bin_dll" || (m.binary.is_some() && !binary_is_ms_valid(&m.binary)) {
+        } else if m.kind == IIS_KIND_BIN_DLL
+            || (m.binary.is_some() && !binary_is_ms_valid(&m.binary))
+        {
             1u8
         } else {
             2u8
@@ -491,5 +490,142 @@ mod iis_tests {
         assert_eq!(mods[0]["name"], "EvilNativeBackdoor");
         assert_eq!(parsed["url_acls"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["listeners"].as_array().unwrap()[0]["pid"], 4);
+    }
+
+    #[test]
+    fn ar2_1_parsed_application_host_and_site_bin_modules_share_vocabulary_and_enrich() {
+        use vindex_ar_win32::{
+            parse_iis_application_host_xml, parse_iis_site_web_config_xml, IIS_ALL_MODULE_KINDS,
+            IIS_KIND_BIN_DLL, IIS_KIND_ISAPI_FILTER, IIS_KIND_MANAGED_HANDLER,
+            IIS_KIND_MANAGED_MODULE, IIS_KIND_NATIVE_HANDLER, IIS_KIND_NATIVE_MODULE,
+        };
+
+        struct EnrichHost {
+            snap: IisHttpSysSnapshot,
+            dll: std::path::PathBuf,
+        }
+        impl EndpointHost for EnrichHost {
+            fn open_verified_file(&self, canonical: &str) -> Result<(File, String), &'static str> {
+                let f = File::open(&self.dll).map_err(|_| "file_not_found")?;
+                Ok((f, canonical.to_string()))
+            }
+            fn read_zone_identifier(&self, _: &File) -> Option<String> { None }
+            fn verify_authenticode(&self, path: &str, _: Option<&File>) -> AuthenticodeInfo {
+                if path.to_ascii_lowercase().contains(r"\inetsrv\authanon.dll") {
+                    AuthenticodeInfo {
+                        status: "Valid",
+                        signer_subject: "CN=Microsoft Windows, O=Microsoft Corporation".into(),
+                        issuer: "CN=Microsoft Windows Production PCA 2011".into(),
+                        catalog: true,
+                    }
+                } else {
+                    AuthenticodeInfo {
+                        status: "NotSigned",
+                        signer_subject: String::new(),
+                        issuer: String::new(),
+                        catalog: false,
+                    }
+                }
+            }
+            fn lookup_tcp_owner(&self, _: IpAddr) -> Result<Option<TcpOwner>, &'static str> { Err("unused") }
+            fn enumerate_process_modules(&self, _: u32, _: u64) -> Result<ProcessModulesSnapshot, &'static str> { Err("unused") }
+            fn snapshot_process_tree(&self, _: u32, _: u8, _: usize) -> Result<ProcessTreeSnapshot, &'static str> { Err("unused") }
+            fn list_sockets_for_pids(&self, _: &[u32], _: usize) -> Result<(Vec<ProcessSocket>, bool), &'static str> { Err("unused") }
+            fn collect_iis_and_httpsys(&self, _: u8, _: Instant) -> Result<IisHttpSysSnapshot, &'static str> {
+                Ok(self.snap.clone())
+            }
+        }
+
+        let app_host = r#"<configuration><system.applicationHost><sites>
+          <site name="Default Web Site" id="1">
+            <application path="/"><virtualDirectory path="/" physicalPath="C:\inetpub\wwwroot" /></application>
+          </site></sites></system.applicationHost>
+          <system.webServer>
+            <globalModules>
+              <add name="AnonymousAuthenticationModule" image="%windir%\System32\inetsrv\authanon.dll" />
+              <add name="EvilNativeGlobal" image="C:\inetpub\wwwroot\bin\evil_global.dll" />
+            </globalModules>
+            <isapiFilters><add name="EvilIsapi" path="C:\inetpub\filters\evil_filt.dll" /></isapiFilters>
+            <modules><add name="EvilManaged" type="Evil.Implant, EvilDll" /></modules>
+            <handlers>
+              <add name="EvilNativeHandler" path="*.cgi" verb="*" scriptProcessor="C:\inetpub\handlers\evil_cgi.dll" />
+            </handlers>
+          </system.webServer></configuration>"#;
+        let web_cfg = r#"<configuration><system.webServer><handlers>
+          <add name="ManagedAshx" path="*.ashx" verb="*" type="Site.ShellHandler" />
+        </handlers></system.webServer></configuration>"#;
+
+        let parsed = parse_iis_application_host_xml(app_host, 16);
+        let site_mods = parse_iis_site_web_config_xml(web_cfg, "Default Web Site");
+        let mut modules: Vec<IisModuleEntry> = parsed
+            .modules
+            .into_iter()
+            .chain(site_mods)
+            .map(|m| IisModuleEntry {
+                scope: m.scope,
+                kind: m.kind,
+                name: m.name,
+                path_or_type: m.path_or_type,
+                site_name: m.site_name,
+                binary: None,
+            })
+            .collect();
+        modules.push(IisModuleEntry {
+            scope: "site_bin".into(),
+            kind: IIS_KIND_BIN_DLL.into(),
+            name: "evil_site.dll".into(),
+            path_or_type: r"C:\inetpub\wwwroot\bin\evil_site.dll".into(),
+            site_name: "Default Web Site".into(),
+            binary: None,
+        });
+        assert!(modules.iter().all(|m| IIS_ALL_MODULE_KINDS.contains(&m.kind.as_str())));
+
+        let tmp = std::env::temp_dir().join(format!("ar2-1-iis-{}.dll", std::process::id()));
+        std::fs::write(&tmp, b"MZ-ar2-1-test-dll").unwrap();
+        let snap = IisHttpSysSnapshot {
+            iis_installed: true,
+            modules,
+            sites: parsed.sites,
+            ..Default::default()
+        };
+        let target = InspectIisTarget { include_signed_modules: false, max_sites: 16 };
+        let verified = VerifiedIntent {
+            action: CompiledAction::InspectIisAndHttpSys(target),
+            target: "include_signed_modules=0,max_sites=16".into(),
+            tenant_uuid: "00000000-0000-4000-8000-000000000001".into(),
+            wazuh_instance_id: "wazuh-dev".into(),
+            enrollment_ref: format!("sha256:{}", "a".repeat(64)),
+            agent_id: "007".into(),
+            execution_id: "11111111-2222-4333-8444-555555555555".into(),
+            nonce: "0".repeat(32),
+            issued_at: 1_765_600_000,
+            expires_at: 1_765_600_120,
+            key_id: "ed25519:0123456789abcdef".into(),
+            intent_sha256: "b".repeat(64),
+        };
+        let host = EnrichHost { snap, dll: tmp.clone() };
+        let out = run_inspect_iis_and_httpsys(&verified, "alert-ar2-1", target, &host, None);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.ok);
+        let v: Value = serde_json::from_str(&out.receipt_lines[0]).unwrap();
+        let mods = v["iis_modules"].as_array().unwrap();
+        // Stock MS-signed authanon.dll MUST be filtered out when include_signed_modules=false.
+        assert!(!mods.iter().any(|m| m["name"] == "AnonymousAuthenticationModule"));
+        // Every file-backed module kind gets SHA-256 + Authenticode enrichment.
+        for (name, expected_kind) in [
+            ("EvilNativeGlobal", IIS_KIND_NATIVE_MODULE),
+            ("EvilIsapi", IIS_KIND_ISAPI_FILTER),
+            ("EvilNativeHandler", IIS_KIND_NATIVE_HANDLER),
+            ("evil_site.dll", IIS_KIND_BIN_DLL),
+        ] {
+            let m = mods.iter().find(|x| x["name"] == name).expect(name);
+            assert_eq!(m["kind"], expected_kind);
+            assert_eq!(m["binary"]["signature_status"], "NotSigned");
+            assert_eq!(m["binary"]["signature_state_id"], 99);
+            assert_eq!(m["binary"]["sha256"].as_str().unwrap().len(), 64);
+        }
+        // Non-file-backed managed module/handler keep canonical kinds with no binary.
+        assert_eq!(mods.iter().find(|x| x["name"] == "EvilManaged").unwrap()["kind"], IIS_KIND_MANAGED_MODULE);
+        assert_eq!(mods.iter().find(|x| x["name"] == "ManagedAshx").unwrap()["kind"], IIS_KIND_MANAGED_HANDLER);
     }
 }

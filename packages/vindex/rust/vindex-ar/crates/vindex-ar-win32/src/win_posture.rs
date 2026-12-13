@@ -9,6 +9,7 @@ use crate::posture_types::{
     expand_known_win_env, is_unc_path, AutorunEntry, DefenderStateSnapshot,
     HttpSysSslBindingEntry, HttpSysUrlAclEntry, IisHttpSysSnapshot, IisModuleEntry,
     PersistenceInventorySnapshot, PersistenceScopeKind, ScheduledTaskEntry, ServiceEntry,
+    IIS_KIND_BIN_DLL,
 };
 use crate::process::collect_toolhelp_entries;
 use crate::util::to_wide;
@@ -947,7 +948,7 @@ pub fn collect_iis_and_httpsys(
                         bin_dlls += 1;
                         snap.modules.push(IisModuleEntry {
                             scope: "site_bin".into(),
-                            kind: "site_bin_dll".into(),
+                            kind: IIS_KIND_BIN_DLL.into(),
                             name,
                             path_or_type: p.to_string_lossy().into_owned(),
                             site_name: site.name.clone(),

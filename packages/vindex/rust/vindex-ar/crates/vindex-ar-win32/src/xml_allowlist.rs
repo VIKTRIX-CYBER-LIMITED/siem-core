@@ -8,7 +8,11 @@
 //!   reads `<machineKey>`, `<connectionStrings>`, `<appSettings>`, `<identity>`,
 //!   `<credentials>`, `<membership>`, `<sessionState>`, or `password` attributes.
 
-use crate::posture_types::{IisAppPoolEntry, IisSiteEntry};
+use crate::posture_types::{
+    IisAppPoolEntry, IisSiteEntry, IIS_KIND_ISAPI_FILTER, IIS_KIND_MANAGED_HANDLER,
+    IIS_KIND_MANAGED_MODULE, IIS_KIND_NATIVE_HANDLER, IIS_KIND_NATIVE_MODULE,
+    IIS_KIND_NATIVE_MODULE_REF,
+};
 
 const MAX_XML_DEPTH: usize = 32;
 const MAX_XML_EVENTS: usize = 32_768;
@@ -361,7 +365,7 @@ fn extract_iis_add_module(
             }
             Some(ParsedIisModule {
                 scope: scope.to_string(),
-                kind: "native_global_module".to_string(),
+                kind: IIS_KIND_NATIVE_MODULE.to_string(),
                 name: name.to_string(),
                 path_or_type: image.to_string(),
                 site_name: site_name.to_string(),
@@ -374,7 +378,7 @@ fn extract_iis_add_module(
             }
             Some(ParsedIisModule {
                 scope: scope.to_string(),
-                kind: "isapi_filter".to_string(),
+                kind: IIS_KIND_ISAPI_FILTER.to_string(),
                 name: name.to_string(),
                 path_or_type: path.to_string(),
                 site_name: site_name.to_string(),
@@ -387,9 +391,9 @@ fn extract_iis_add_module(
             }
             // Managed module has a `type` attribute; native module references a globalModule by name.
             let kind = if mtype.is_empty() {
-                "native_module_ref"
+                IIS_KIND_NATIVE_MODULE_REF
             } else {
-                "managed_module"
+                IIS_KIND_MANAGED_MODULE
             };
             Some(ParsedIisModule {
                 scope: scope.to_string(),
@@ -413,9 +417,9 @@ fn extract_iis_add_module(
             Some(ParsedIisModule {
                 scope: scope.to_string(),
                 kind: if !script_proc.is_empty() {
-                    "native_handler"
+                    IIS_KIND_NATIVE_HANDLER
                 } else {
-                    "managed_handler"
+                    IIS_KIND_MANAGED_HANDLER
                 }
                 .to_string(),
                 name: name.to_string(),
@@ -592,6 +596,7 @@ pub fn parse_iis_site_web_config_xml(xml: &str, site_name: &str) -> Vec<ParsedIi
 #[cfg(test)]
 mod xml_allowlist_tests {
     use super::*;
+    use crate::posture_types::IIS_ALL_MODULE_KINDS;
 
     #[test]
     fn parses_iis_application_host_and_web_config_with_zero_secret_leakage() {
@@ -651,10 +656,11 @@ mod xml_allowlist_tests {
         assert_eq!(parsed.sites.len(), 1);
         assert_eq!(parsed.sites[0].physical_path, r"C:\inetpub\wwwroot");
         assert_eq!(parsed.sites[0].bindings.len(), 2);
-        assert!(parsed.modules.iter().any(|m| m.name == "EvilNativeMod" && m.kind == "native_global_module"));
+        assert!(parsed.modules.iter().all(|m| IIS_ALL_MODULE_KINDS.contains(&m.kind.as_str())));
+        assert!(parsed.modules.iter().any(|m| m.name == "EvilNativeMod" && m.kind == IIS_KIND_NATIVE_MODULE));
         assert!(parsed.modules.iter().any(|m| m.name == "UncTrap" && m.path_or_type.starts_with(r"\\192.0.2.1")));
-        assert!(parsed.modules.iter().any(|m| m.name == "NemesManaged" && m.kind == "managed_module"));
-        assert!(parsed.modules.iter().any(|m| m.name == "CustomFilter" && m.kind == "isapi_filter"));
+        assert!(parsed.modules.iter().any(|m| m.name == "NemesManaged" && m.kind == IIS_KIND_MANAGED_MODULE));
+        assert!(parsed.modules.iter().any(|m| m.name == "CustomFilter" && m.kind == IIS_KIND_ISAPI_FILTER));
 
         let web_cfg = r#"<configuration>
   <connectionStrings><add name="s" connectionString="Password=WEB_CFG_SECRET"/></connectionStrings>

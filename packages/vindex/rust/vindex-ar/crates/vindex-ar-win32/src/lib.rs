@@ -51,11 +51,14 @@ pub use network::{
     TcpOwner,
 };
 pub use posture_types::{
-    expand_known_win_env, extract_windows_binary_path, is_microsoft_signed_valid, is_unc_path,
-    map_signature_state_id, AutorunEntry, BinaryIdentity, DefenderStateSnapshot,
-    HttpSysSslBindingEntry, HttpSysUrlAclEntry, IisAppPoolEntry, IisHttpSysSnapshot,
-    IisModuleEntry, IisSiteEntry, PersistenceInventorySnapshot, PersistenceScopeKind,
-    ScheduledTaskEntry, ServiceEntry, WmiSubscriptionEntry,
+    expand_known_win_env, extract_windows_binary_path, is_iis_file_backed_kind,
+    is_microsoft_signed_valid, is_unc_path, map_signature_state_id, AutorunEntry, BinaryIdentity,
+    DefenderStateSnapshot, HttpSysSslBindingEntry, HttpSysUrlAclEntry, IisAppPoolEntry,
+    IisHttpSysSnapshot, IisModuleEntry, IisSiteEntry, PersistenceInventorySnapshot,
+    PersistenceScopeKind, ScheduledTaskEntry, ServiceEntry, WmiSubscriptionEntry,
+    IIS_ALL_MODULE_KINDS, IIS_FILE_BACKED_MODULE_KINDS, IIS_KIND_BIN_DLL, IIS_KIND_ISAPI_FILTER,
+    IIS_KIND_MANAGED_HANDLER, IIS_KIND_MANAGED_MODULE, IIS_KIND_NATIVE_HANDLER,
+    IIS_KIND_NATIVE_MODULE, IIS_KIND_NATIVE_MODULE_REF,
 };
 pub use process::{
     enumerate_process_modules, is_protected_process_name, map_integrity_rid, resolve_process_tree,

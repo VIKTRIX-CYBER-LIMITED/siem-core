@@ -118,6 +118,38 @@ pub struct PersistenceInventorySnapshot {
     pub wmi_error: Option<String>,
 }
 
+/// Canonical IIS module `kind` vocabulary shared between Rust producers
+/// (`xml_allowlist.rs`, `win_posture.rs`), the Rust enricher (`iis.rs`), and the
+/// Python server consumer (`core/ar_posture.py`). Never construct ad-hoc kind strings.
+pub const IIS_KIND_NATIVE_MODULE: &str = "native_module";
+pub const IIS_KIND_NATIVE_MODULE_REF: &str = "native_module_ref";
+pub const IIS_KIND_MANAGED_MODULE: &str = "managed_module";
+pub const IIS_KIND_ISAPI_FILTER: &str = "isapi_filter";
+pub const IIS_KIND_NATIVE_HANDLER: &str = "native_handler";
+pub const IIS_KIND_MANAGED_HANDLER: &str = "managed_handler";
+pub const IIS_KIND_BIN_DLL: &str = "bin_dll";
+
+pub const IIS_ALL_MODULE_KINDS: &[&str] = &[
+    IIS_KIND_NATIVE_MODULE,
+    IIS_KIND_NATIVE_MODULE_REF,
+    IIS_KIND_MANAGED_MODULE,
+    IIS_KIND_ISAPI_FILTER,
+    IIS_KIND_NATIVE_HANDLER,
+    IIS_KIND_MANAGED_HANDLER,
+    IIS_KIND_BIN_DLL,
+];
+
+pub const IIS_FILE_BACKED_MODULE_KINDS: &[&str] = &[
+    IIS_KIND_NATIVE_MODULE,
+    IIS_KIND_ISAPI_FILTER,
+    IIS_KIND_NATIVE_HANDLER,
+    IIS_KIND_BIN_DLL,
+];
+
+pub fn is_iis_file_backed_kind(kind: &str) -> bool {
+    IIS_FILE_BACKED_MODULE_KINDS.contains(&kind)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IisModuleEntry {
     pub scope: String,
