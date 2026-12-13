@@ -22,7 +22,7 @@ use vindex_ar_win32::{
     AutorunEntry, BinaryIdentity, DefenderStateSnapshot, ScheduledTaskEntry, ServiceEntry,
 };
 
-pub const PERSISTENCE_DEADLINE_SECS: u64 = 20;
+pub const PERSISTENCE_DEADLINE_SECS: u64 = 35;
 pub const MAX_POSTURE_HASH_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ENRICHED_BINARIES: usize = 640;
 const MAX_TASKS_RETURNED: usize = 128;
@@ -668,12 +668,14 @@ pub fn run_inventory_persistence(
     };
 
     let mut enricher = BinaryEnricher::new(host, deadline);
+    // Enrich compact, high-signal scopes (autoruns, tasks) BEFORE ~700 services so OS
+    // drivers can never starve Run/Winlogon/IFEO/AppInit/LSA or scheduled task verification.
+    let (autoruns, autos_trunc) =
+        build_autorun_receipts(snap.autoruns, target.include_microsoft_signed, &mut enricher);
     let (tasks, tasks_trunc) =
         build_task_receipts(snap.tasks, target.include_microsoft_signed, &mut enricher);
     let (services, svcs_trunc) =
         build_service_receipts(snap.services, target.include_microsoft_signed, &mut enricher);
-    let (autoruns, autos_trunc) =
-        build_autorun_receipts(snap.autoruns, target.include_microsoft_signed, &mut enricher);
 
     let mut wmi: Vec<WmiSubscriptionReceipt> = snap
         .wmi_subscriptions
