@@ -42,6 +42,20 @@ impl From<AuthenticodeInfo> for AuthenticodeReceipt {
     }
 }
 
+/// Timed host-isolation outcome (`isolate_host`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct IsolationReceipt {
+    pub mode: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub rule_group: String,
+    pub revert_at_unix: i64,
+    pub rules_applied: usize,
+    pub manager_addr_count: usize,
+    pub dns_allowed: bool,
+    pub dhcp_allowed: bool,
+    pub reverted: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ZoneIdentifierReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,6 +188,10 @@ pub struct ArReceiptBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub create_time_100ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_pids: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<IsolationReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub modules: Option<Vec<ModuleReceipt>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_modules: Option<u32>,
@@ -299,6 +317,8 @@ impl ArReceiptBody {
             signature_status: None,
             signer: None,
             create_time_100ns: None,
+            failed_pids: None,
+            isolation: None,
             modules: None,
             total_modules: None,
             modules_truncated: None,
@@ -531,7 +551,10 @@ fn is_sensitive_key_name(norm_key: &str) -> bool {
     if INLINE_SECRET_KEYS.contains(&norm_key) {
         return true;
     }
-    if INLINE_SECRET_SUBSTRINGS.iter().any(|s| norm_key.contains(s)) {
+    if INLINE_SECRET_SUBSTRINGS
+        .iter()
+        .any(|s| norm_key.contains(s))
+    {
         return true;
     }
     norm_key.ends_with("_key")
@@ -545,10 +568,10 @@ fn is_sensitive_key_name(norm_key: &str) -> bool {
 fn looks_like_standalone_secret(tok: &str) -> bool {
     let trimmed = tok.trim_matches(['"', '\'', ';', ',']);
     if (trimmed.starts_with("AKIA") || trimmed.starts_with("ASIA"))
-        && trimmed
-            .as_bytes()
-            .get(..20)
-            .is_some_and(|p| p.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        && trimmed.as_bytes().get(..20).is_some_and(|p| {
+            p.iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
     {
         return true;
     }
@@ -774,11 +797,7 @@ pub fn max_chunked_payload_bytes(
     };
     let probe_signed = SignedChunkedReceiptPart {
         body: probe_body,
-        receipt_hmac: if has_hmac {
-            Some("0".repeat(64))
-        } else {
-            None
-        },
+        receipt_hmac: if has_hmac { Some("0".repeat(64)) } else { None },
     };
     let Some(probe_encoded) = encode_canonical(&probe_signed) else {
         return 0;

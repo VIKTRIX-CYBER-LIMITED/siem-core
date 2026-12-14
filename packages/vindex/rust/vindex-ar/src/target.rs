@@ -14,6 +14,90 @@ pub const MIN_TREE_MAX_DEPTH: u8 = 1;
 pub const MAX_TREE_MAX_DEPTH: u8 = 4;
 pub const MIN_IIS_MAX_SITES: u8 = 1;
 pub const MAX_IIS_MAX_SITES: u8 = 32;
+pub const MAX_KILL_TARGET_LEN: usize = 64;
+pub const MIN_ISOLATION_TTL_SECONDS: u32 = 60;
+pub const MAX_ISOLATION_TTL_SECONDS: u32 = 3600;
+pub const ISOLATION_REVERT_TARGET: &str = "revert";
+
+/// Canonical PID-reuse fence used by containment: `pid=<u32>,create_time_100ns=<u64>`.
+pub fn validate_kill_process_tree_target(raw: &str) -> Result<(u32, u64), &'static str> {
+    if raw.is_empty() {
+        return Err("missing_target");
+    }
+    if raw.len() > MAX_KILL_TARGET_LEN {
+        return Err("target_oversized");
+    }
+    if raw != raw.trim() {
+        return Err("non_canonical_target");
+    }
+    let Some((pid_raw, ct_raw)) = raw.split_once(',') else {
+        return Err("invalid_target");
+    };
+    if ct_raw.contains(',') {
+        return Err("invalid_target");
+    }
+    let Some(pid_text) = pid_raw.strip_prefix("pid=") else {
+        return Err("invalid_target");
+    };
+    let Some(ct_text) = ct_raw.strip_prefix("create_time_100ns=") else {
+        return Err("invalid_target");
+    };
+    let pid = parse_strict_u32(pid_text)?;
+    let create_time_100ns = parse_strict_u64(ct_text)?;
+    if pid == 0 || create_time_100ns == 0 {
+        return Err("invalid_target");
+    }
+    Ok((pid, create_time_100ns))
+}
+
+fn parse_strict_u32(raw: &str) -> Result<u32, &'static str> {
+    if raw.is_empty()
+        || raw.len() > 10
+        || raw.starts_with('0')
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid_target");
+    }
+    raw.parse::<u32>().map_err(|_| "invalid_target")
+}
+
+fn parse_strict_u64(raw: &str) -> Result<u64, &'static str> {
+    if raw.is_empty()
+        || raw.len() > 20
+        || raw.starts_with('0')
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid_target");
+    }
+    raw.parse::<u64>().map_err(|_| "invalid_target")
+}
+
+/// `isolate_host` target is either the local agent binding `agent:<id>` (apply) or `revert`.
+pub fn validate_isolate_host_target(raw: &str) -> Result<(), &'static str> {
+    if raw.is_empty() {
+        return Err("missing_target");
+    }
+    if raw.len() > 16 {
+        return Err("target_oversized");
+    }
+    if raw != raw.trim() {
+        return Err("non_canonical_target");
+    }
+    if raw == ISOLATION_REVERT_TARGET {
+        return Ok(());
+    }
+    let Some(agent_raw) = raw.strip_prefix("agent:") else {
+        return Err("invalid_target");
+    };
+    if agent_raw.is_empty()
+        || agent_raw.len() > 6
+        || !agent_raw.bytes().all(|b| b.is_ascii_digit())
+        || agent_raw.parse::<u32>().unwrap_or(0) == 0
+    {
+        return Err("invalid_target");
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InventoryPersistenceTarget {
@@ -95,7 +179,10 @@ pub fn validate_hash_file_target(raw: &str) -> Result<(), &'static str> {
     if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
         return Err("unc_or_relative_path_denied");
     }
-    if raw.bytes().any(|b| matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*')) {
+    if raw
+        .bytes()
+        .any(|b| matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+    {
         return Err("invalid_target_chars");
     }
     if raw[2..].contains(':') {
@@ -144,7 +231,10 @@ pub fn validate_hash_file_target(raw: &str) -> Result<(), &'static str> {
     {
         return Err("path_denied");
     }
-    if HASH_ALLOWED_USER_TOKENS.iter().any(|tok| lowered.contains(tok)) {
+    if HASH_ALLOWED_USER_TOKENS
+        .iter()
+        .any(|tok| lowered.contains(tok))
+    {
         return Ok(());
     }
     Err("path_denied")
@@ -372,7 +462,12 @@ fn validate_hunt_extra_root(raw: &str) -> Result<String, &'static str> {
             return Err("invalid_hunt_root");
         }
         for seg in raw[3..].split('\\') {
-            if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.ends_with('.')
+                || seg.ends_with(' ')
+            {
                 return Err("invalid_hunt_root");
             }
             let stem = seg.split('.').next().unwrap_or("").to_ascii_lowercase();

@@ -151,7 +151,43 @@ fn load_runtime_config() -> Result<RuntimeConfig, String> {
     })
 }
 
+/// Local auto-revert watchdog: `vindex-ar --revert-isolation <state> --revert-at <unix>`.
+/// The same binary, a fail-safe direction only (it can remove our rules, never add one).
+fn run_revert_watchdog() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(pos) = args.iter().position(|a| a == "--revert-isolation") else {
+        return false;
+    };
+    let Some(path) = args.get(pos + 1).cloned() else {
+        return true;
+    };
+    let deadline = args
+        .iter()
+        .position(|a| a == "--revert-at")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let host = vindex_ar::NativeEndpointHost;
+    if deadline > 0 {
+        loop {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            if now >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+    let _ = vindex_ar::isolation::revert(&host, Path::new(&path));
+    true
+}
+
 fn main() {
+    if run_revert_watchdog() {
+        return;
+    }
     vindex_ar_win32::harden_process();
     arm_watchdog();
 

@@ -6,6 +6,8 @@ pub mod hunt;
 pub mod hunt_walk;
 pub mod iis;
 pub mod inspect;
+pub mod isolation;
+pub mod kill;
 pub mod nonce;
 pub mod pinned_keys;
 pub mod posture;
@@ -30,7 +32,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vindex_ar_win32::{
     AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEnumResult,
     IisHttpSysSnapshot, PersistenceInventorySnapshot, PersistenceScopeKind, ProcessModulesSnapshot,
@@ -106,6 +108,67 @@ pub trait EndpointHost {
     ) -> Result<IisHttpSysSnapshot, &'static str> {
         vindex_ar_win32::collect_iis_and_httpsys(max_sites, deadline)
     }
+
+    // --- Containment (RUST-AR0B) ---------------------------------------------------------
+    fn current_pid(&self) -> u32 {
+        std::process::id()
+    }
+    fn process_create_time(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+    fn process_ancestors(&self, _pid: u32, _max: usize) -> Vec<u32> {
+        Vec::new()
+    }
+    fn suspend_process(&self, _pid: u32, _expected_ct: u64) -> Result<(), &'static str> {
+        Err("unsupported_action")
+    }
+    fn resume_process(&self, _pid: u32) -> Result<(), &'static str> {
+        Err("unsupported_action")
+    }
+    fn terminate_process(&self, _pid: u32, _expected_ct: Option<u64>) -> Result<(), &'static str> {
+        Err("unsupported_action")
+    }
+    fn is_protected_endpoint_process(&self, _name: &str, _image: &str) -> bool {
+        false
+    }
+    fn isolation_state_path(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from("isolation.v1.json")
+    }
+    fn isolation_mode(&self) -> &'static str {
+        "unsupported"
+    }
+    fn manager_addresses(&self) -> Result<Vec<String>, &'static str> {
+        Err("unsupported_action")
+    }
+    fn isolation_capture(&self) -> Result<Vec<vindex_ar_win32::ProfilePolicy>, &'static str> {
+        Ok(Vec::new())
+    }
+    fn isolation_apply(
+        &self,
+        _rule_group: &str,
+        _manager_ips: &[String],
+    ) -> Result<usize, &'static str> {
+        Err("unsupported_action")
+    }
+    fn isolation_revert(
+        &self,
+        _rule_group: &str,
+        _previous: &[vindex_ar_win32::ProfilePolicy],
+    ) -> Result<(), &'static str> {
+        Err("unsupported_action")
+    }
+    fn spawn_isolation_watchdog(
+        &self,
+        _revert_at: i64,
+        _state_path: &std::path::Path,
+    ) -> Result<(), &'static str> {
+        Err("unsupported_action")
+    }
+    fn recover_expired_isolation(
+        &self,
+    ) -> Option<Result<isolation::IsolationReceipt, &'static str>> {
+        None
+    }
 }
 
 pub struct NativeEndpointHost;
@@ -151,6 +214,150 @@ impl EndpointHost for NativeEndpointHost {
     ) -> Result<(Vec<ProcessSocket>, bool), &'static str> {
         vindex_ar_win32::list_sockets_for_pids(pids, max_sockets)
     }
+
+    fn process_create_time(&self, pid: u32) -> Option<u64> {
+        vindex_ar_win32::process_create_time_100ns(pid)
+    }
+
+    fn process_ancestors(&self, pid: u32, max: usize) -> Vec<u32> {
+        vindex_ar_win32::process_ancestors(pid, max)
+    }
+
+    fn suspend_process(&self, pid: u32, expected_ct: u64) -> Result<(), &'static str> {
+        vindex_ar_win32::suspend_process_fenced(pid, expected_ct)
+    }
+
+    fn resume_process(&self, pid: u32) -> Result<(), &'static str> {
+        vindex_ar_win32::resume_process(pid)
+    }
+
+    fn terminate_process(&self, pid: u32, expected_ct: Option<u64>) -> Result<(), &'static str> {
+        vindex_ar_win32::terminate_process_fenced(pid, expected_ct)
+    }
+
+    fn is_protected_endpoint_process(&self, name: &str, image: &str) -> bool {
+        vindex_ar_win32::is_protected_kill_target(name, image)
+    }
+
+    fn isolation_state_path(&self) -> std::path::PathBuf {
+        agent_layout().1.join("state").join("isolation.v1.json")
+    }
+
+    fn isolation_mode(&self) -> &'static str {
+        vindex_ar_win32::isolation_mode()
+    }
+
+    fn manager_addresses(&self) -> Result<Vec<String>, &'static str> {
+        vindex_ar_win32::manager_addresses(&agent_layout().0.join("ossec.conf"))
+    }
+
+    fn isolation_capture(&self) -> Result<Vec<vindex_ar_win32::ProfilePolicy>, &'static str> {
+        vindex_ar_win32::isolation_capture()
+    }
+
+    fn isolation_apply(
+        &self,
+        rule_group: &str,
+        manager_ips: &[String],
+    ) -> Result<usize, &'static str> {
+        vindex_ar_win32::apply_isolation(rule_group, manager_ips)
+    }
+
+    fn isolation_revert(
+        &self,
+        rule_group: &str,
+        previous: &[vindex_ar_win32::ProfilePolicy],
+    ) -> Result<(), &'static str> {
+        vindex_ar_win32::revert_isolation(rule_group, previous)
+    }
+
+    fn spawn_isolation_watchdog(
+        &self,
+        revert_at: i64,
+        state_path: &std::path::Path,
+    ) -> Result<(), &'static str> {
+        let exe = std::env::current_exe().map_err(|_| "watchdog_unavailable")?;
+        let deadline = revert_at.to_string();
+        spawn_detached(&exe, state_path, &deadline)
+    }
+
+    fn recover_expired_isolation(
+        &self,
+    ) -> Option<Result<isolation::IsolationReceipt, &'static str>> {
+        isolation::revert_if_expired(self)
+    }
+}
+
+/// `(agent_root, active_response_dir)` for the installed layout
+/// `<agent>\active-response\bin\vindex-ar.exe`.
+fn agent_layout() -> (std::path::PathBuf, std::path::PathBuf) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let bin_dir = exe
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let ar_dir = bin_dir
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| bin_dir.clone());
+    let agent_root = ar_dir
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| ar_dir.clone());
+    (agent_root, ar_dir)
+}
+
+#[cfg(windows)]
+fn spawn_detached(
+    exe: &std::path::Path,
+    state: &std::path::Path,
+    deadline: &str,
+) -> Result<(), &'static str> {
+    use std::os::windows::process::CommandExt;
+    let state = state.to_str().ok_or("watchdog_unavailable")?;
+    std::process::Command::new(exe)
+        .args(["--revert-isolation", state, "--revert-at", deadline])
+        .creation_flags(0x0800_0000 | 0x0000_0008)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "watchdog_unavailable")
+}
+
+#[cfg(not(windows))]
+fn spawn_detached(
+    exe: &std::path::Path,
+    state: &std::path::Path,
+    deadline: &str,
+) -> Result<(), &'static str> {
+    let state = state.to_str().ok_or("watchdog_unavailable")?;
+    let setsid = if std::path::Path::new("/usr/bin/setsid").is_file() {
+        "/usr/bin/setsid"
+    } else if std::path::Path::new("/bin/setsid").is_file() {
+        "/bin/setsid"
+    } else {
+        "setsid"
+    };
+    let spawned = std::process::Command::new(setsid)
+        .arg(exe)
+        .args(["--revert-isolation", state, "--revert-at", deadline])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if spawned.is_ok() {
+        return Ok(());
+    }
+    std::process::Command::new(exe)
+        .args(["--revert-isolation", state, "--revert-at", deadline])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "watchdog_unavailable")
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +592,165 @@ fn run_investigate_ip(
     }
 }
 
+fn receipt_isolation(value: isolation::IsolationReceipt) -> receipt::IsolationReceipt {
+    receipt::IsolationReceipt {
+        mode: value.mode,
+        rule_group: value.rule_group,
+        revert_at_unix: value.revert_at_unix,
+        rules_applied: value.rules_applied,
+        manager_addr_count: value.manager_addr_count,
+        dns_allowed: value.dns_allowed,
+        dhcp_allowed: value.dhcp_allowed,
+        reverted: value.reverted,
+    }
+}
+
+fn run_kill_process_tree(
+    verified: &VerifiedIntent,
+    alert_id: &str,
+    pid: u32,
+    create_time_100ns: u64,
+    host: &dyn EndpointHost,
+    hmac_key: Option<&[u8; 32]>,
+) -> ExecutionOutcome {
+    let self_pid = host.current_pid();
+    match kill::kill_process_tree(host, pid, create_time_100ns, self_pid) {
+        Ok(report) => {
+            let ok = report.failed_pids.is_empty();
+            let status = if ok { "ok" } else { "partial" };
+            let mut body = verified_body(verified, alert_id, "kill_process_tree", ok, status);
+            body.ocsf_class_uids = vec![7003, 5015, 5012];
+            body.pid = Some(report.pid);
+            body.create_time_100ns = Some(report.create_time_100ns);
+            if !report.image.is_empty() {
+                body.image = Some(report.image);
+            }
+            body.failed_pids = Some(report.failed_pids.clone());
+            body.processes = Some(report.processes);
+            body.processes_truncated = Some(report.processes_truncated);
+            body.sockets = if report.sockets.is_empty() {
+                None
+            } else {
+                Some(report.sockets)
+            };
+            body.sockets_truncated = Some(report.sockets_truncated);
+            finish_outcome(if ok { 0 } else { 1 }, ok, None, body, hmac_key)
+        }
+        Err(err_code) => {
+            let refused = matches!(
+                err_code,
+                "protected_target" | "pid_reused_or_exited" | "unverified_target" | "pid_not_found"
+            );
+            let mut body = verified_body(
+                verified,
+                alert_id,
+                "kill_process_tree",
+                false,
+                if refused { "refused" } else { "error" },
+            );
+            body.ocsf_class_uids = vec![7003];
+            body.pid = Some(pid);
+            body.create_time_100ns = Some(create_time_100ns);
+            body.error = Some(err_code.to_string());
+            finish_outcome(
+                if refused { 2 } else { 1 },
+                false,
+                Some(err_code),
+                body,
+                hmac_key,
+            )
+        }
+    }
+}
+
+fn run_isolate_host(
+    verified: &VerifiedIntent,
+    alert_id: &str,
+    ttl_seconds: u32,
+    revert: bool,
+    host: &dyn EndpointHost,
+    hmac_key: Option<&[u8; 32]>,
+) -> ExecutionOutcome {
+    let outcome = if revert {
+        isolation::revert_signed(host)
+    } else {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        isolation::apply(
+            host,
+            &isolation::IsolationSpec {
+                execution_id: verified.execution_id.clone(),
+                intent_sha256: verified.intent_sha256.clone(),
+                enrollment_ref: verified.enrollment_ref.clone(),
+                ttl_seconds,
+            },
+            now,
+        )
+    };
+    match outcome {
+        Ok(receipt) => {
+            let status = if revert { "reverted" } else { "applied" };
+            let mut body = verified_body(verified, alert_id, "isolate_host", true, status);
+            body.ocsf_class_uids = vec![7003];
+            body.isolation = Some(receipt_isolation(receipt));
+            finish_outcome(0, true, None, body, hmac_key)
+        }
+        Err(err_code) => {
+            let refused = matches!(
+                err_code,
+                "invalid_ttl"
+                    | "manager_addresses_unavailable"
+                    | "manager_config_unreadable"
+                    | "isolation_already_active"
+                    | "invalid_execution_id"
+            );
+            let mut body = verified_body(
+                verified,
+                alert_id,
+                "isolate_host",
+                false,
+                if refused { "refused" } else { "error" },
+            );
+            body.ocsf_class_uids = vec![7003];
+            body.error = Some(err_code.to_string());
+            finish_outcome(
+                if refused { 2 } else { 1 },
+                false,
+                Some(err_code),
+                body,
+                hmac_key,
+            )
+        }
+    }
+}
+
+fn revert_on_manager_delete(host: &dyn EndpointHost, echoes: &OuterEchoes) -> ExecutionOutcome {
+    let path = host.isolation_state_path();
+    let meta = ReceiptMeta {
+        execution_id: sanitize_field(echoes.execution_id.as_deref().unwrap_or(""), 64),
+        agent_id: sanitize_field(echoes.agent_id.as_deref().unwrap_or(""), 16),
+        alert_id: echoes.alert_id.clone(),
+        nonce: String::new(),
+        intent_sha256: String::new(),
+    };
+    match isolation::revert(host, &path) {
+        Ok(receipt) => {
+            let mut body = ArReceiptBody::base("isolate_host", true, "reverted", meta);
+            body.ocsf_class_uids = vec![7003];
+            body.isolation = Some(receipt_isolation(receipt));
+            finish_outcome(0, true, None, body, None)
+        }
+        Err(err_code) => {
+            let mut body = ArReceiptBody::base("isolate_host", false, "error", meta);
+            body.ocsf_class_uids = vec![7003];
+            body.error = Some(err_code.to_string());
+            finish_outcome(1, false, Some(err_code), body, None)
+        }
+    }
+}
+
 /// Process a single bounded Wazuh `execd` JSON line end-to-end (verify -> dispatch -> receipt).
 pub fn execute_stdin_line(
     raw_line: &str,
@@ -407,6 +773,9 @@ pub fn execute_stdin_line(
         Err(_) => return refusal_receipt("unknown", "", "", "", "bad_json", None),
     };
 
+    // A host that rebooted mid-isolation has no watchdog; heal on the next manager command.
+    let _ = host.recover_expired_isolation();
+
     let echoes = extract_outer_echoes(&msg);
     let exec_hint = echoes.execution_id.as_deref().unwrap_or("");
     let agent_hint = echoes.agent_id.as_deref().unwrap_or("");
@@ -417,6 +786,13 @@ pub fn execute_stdin_line(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    if command == "delete" {
+        let explicit_isolate = echoes.action.as_deref() == Some("isolate_host");
+        let has_state = host.isolation_state_path().is_file();
+        if explicit_isolate || has_state {
+            return revert_on_manager_delete(host, &echoes);
+        }
+    }
     if command != "add" {
         return refusal_receipt(
             "unknown",
@@ -459,6 +835,8 @@ pub fn execute_stdin_line(
         "hunt_ioc" => "hunt_ioc",
         "inventory_persistence" => "inventory_persistence",
         "inspect_iis_and_httpsys" => "inspect_iis_and_httpsys",
+        "kill_process_tree" => "kill_process_tree",
+        "isolate_host" => "isolate_host",
         _ => "unknown",
     };
 
@@ -544,6 +922,17 @@ pub fn execute_stdin_line(
                 body.include_signed_modules = Some(t.include_signed_modules);
                 body.max_sites = Some(t.max_sites);
             }
+            CompiledAction::KillProcessTree {
+                pid,
+                create_time_100ns,
+            } => {
+                body.ocsf_class_uids = vec![7003];
+                body.pid = Some(*pid);
+                body.create_time_100ns = Some(*create_time_100ns);
+            }
+            CompiledAction::IsolateHost { .. } => {
+                body.ocsf_class_uids = vec![7003];
+            }
         }
         return finish_outcome(0, true, None, body, receipt_key.as_deref());
     }
@@ -602,6 +991,28 @@ pub fn execute_stdin_line(
             &verified,
             &echoes.alert_id,
             *target,
+            host,
+            receipt_key.as_deref(),
+        ),
+        CompiledAction::KillProcessTree {
+            pid,
+            create_time_100ns,
+        } => run_kill_process_tree(
+            &verified,
+            &echoes.alert_id,
+            *pid,
+            *create_time_100ns,
+            host,
+            receipt_key.as_deref(),
+        ),
+        CompiledAction::IsolateHost {
+            ttl_seconds,
+            revert,
+        } => run_isolate_host(
+            &verified,
+            &echoes.alert_id,
+            *ttl_seconds,
+            *revert,
             host,
             receipt_key.as_deref(),
         ),

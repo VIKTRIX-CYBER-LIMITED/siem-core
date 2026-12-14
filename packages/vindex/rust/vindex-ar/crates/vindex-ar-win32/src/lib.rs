@@ -6,6 +6,7 @@
 #![cfg_attr(windows, deny(unsafe_code))]
 
 mod authenticode;
+mod contain;
 mod file_walk;
 mod harden;
 mod hunt_os;
@@ -27,12 +28,22 @@ mod win_wmi;
 mod xml_allowlist;
 
 pub use authenticode::{verify_authenticode, AuthenticodeInfo};
+pub use contain::{
+    apply_isolation, is_protected_kill_target, isolation_capture, isolation_mode,
+    manager_addresses, process_ancestors, process_create_time_100ns, resume_process,
+    revert_isolation, suspend_process_fenced, terminate_process_fenced, ProfilePolicy,
+};
 pub use file_walk::{
     atomic_replace_file, lock_file_exclusive, normalize_final_dos_path, open_verified_disk_file,
     read_zone_identifier_from_handle, split_local_drive_path, walk_verified_path, ComponentFs,
     HandleMetadata,
 };
 pub use harden::harden_process;
+#[cfg(not(windows))]
+pub use hunt_os::{
+    collect_hunt_persistence, discover_hunt_roots, enumerate_hunt_processes, is_reparse_metadata,
+    open_hunt_file,
+};
 pub use hunt_os::{
     collect_linux_persistence_in, decode_xml_bytes, discover_linux_hunt_roots_in,
     enumerate_linux_processes_in, extract_iis_module_entries, extract_iis_module_entries_checked,
@@ -43,19 +54,8 @@ pub use hunt_os::{
     MAX_PERSIST_TOTAL_BYTES, MAX_PROC_CMDLINE_BYTES, MAX_PROC_STATUS_BYTES,
     WINDOWS_OS_TOP_LEVEL_EXCLUDES,
 };
-#[cfg(not(windows))]
-pub use hunt_os::{
-    collect_hunt_persistence, discover_hunt_roots, enumerate_hunt_processes, is_reparse_metadata,
-    open_hunt_file,
-};
-#[cfg(windows)]
-pub use win_hunt::{
-    collect_hunt_persistence, discover_hunt_roots, enumerate_hunt_processes, is_reparse_metadata,
-    open_hunt_file,
-};
 pub use network::{
-    list_sockets_for_pids, lookup_tcp_owner, map_tcp_state_ocsf, ntohs_u32, ProcessSocket,
-    TcpOwner,
+    list_sockets_for_pids, lookup_tcp_owner, map_tcp_state_ocsf, ntohs_u32, ProcessSocket, TcpOwner,
 };
 pub use posture_fs::{
     collect_iis_site_artifacts_with, read_bounded_file_checked, read_iis_app_host_with,
@@ -81,6 +81,11 @@ pub use reg_bounds::{
     bounded_enum_subkeys, bounded_enum_values, bounded_query_value, merge_reg_skips, push_reg_skip,
     record_reg_open_error, RegEnumResult, RegQueryStep, RegStep, INITIAL_REG_VALUE_BYTES,
     MAX_REG_SKIPPED_SCOPES, MAX_REG_VALUE_BYTES, WIN_ERROR_ACCESS_DENIED, WIN_ERROR_FILE_NOT_FOUND,
+};
+#[cfg(windows)]
+pub use win_hunt::{
+    collect_hunt_persistence, discover_hunt_roots, enumerate_hunt_processes, is_reparse_metadata,
+    open_hunt_file,
 };
 pub use xml_allowlist::{
     parse_iis_application_host_xml, parse_iis_site_web_config_xml, parse_scheduled_task_xml,

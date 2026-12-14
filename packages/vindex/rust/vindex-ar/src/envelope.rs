@@ -4,8 +4,10 @@ use crate::pinned_keys::{ct_str_eq, lookup_pinned_key, PinnedKey};
 use crate::target::{
     validate_hash_file_target, validate_hunt_ioc_target, validate_inspect_iis_target,
     validate_inspect_process_modules_target, validate_inspect_process_tree_sockets_target,
-    validate_inventory_persistence_target, validate_investigate_ip_target, HuntQuery,
-    InspectIisTarget, InventoryPersistenceTarget,
+    validate_inventory_persistence_target, validate_investigate_ip_target,
+    validate_isolate_host_target, validate_kill_process_tree_target, HuntQuery, InspectIisTarget,
+    InventoryPersistenceTarget, ISOLATION_REVERT_TARGET, MAX_ISOLATION_TTL_SECONDS,
+    MIN_ISOLATION_TTL_SECONDS,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -33,6 +35,8 @@ pub enum CompiledAction {
     HuntIoc(HuntQuery),
     InventoryPersistence(InventoryPersistenceTarget),
     InspectIisAndHttpSys(InspectIisTarget),
+    KillProcessTree { pid: u32, create_time_100ns: u64 },
+    IsolateHost { ttl_seconds: u32, revert: bool },
 }
 
 impl CompiledAction {
@@ -45,6 +49,8 @@ impl CompiledAction {
             Self::HuntIoc(_) => "hunt_ioc",
             Self::InventoryPersistence(_) => "inventory_persistence",
             Self::InspectIisAndHttpSys(_) => "inspect_iis_and_httpsys",
+            Self::KillProcessTree { .. } => "kill_process_tree",
+            Self::IsolateHost { .. } => "isolate_host",
         }
     }
 }
@@ -132,7 +138,10 @@ fn is_valid_sha256_ref(s: &str) -> bool {
     let Some(hex) = s.strip_prefix("sha256:") else {
         return false;
     };
-    hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 fn is_valid_agent_id(s: &str) -> bool {
@@ -152,7 +161,10 @@ fn is_valid_key_id(s: &str) -> bool {
     let Some(hex) = s.strip_prefix("ed25519:") else {
         return false;
     };
-    hex.len() == 16 && hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    hex.len() == 16
+        && hex
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 /// Exact byte-for-byte match with `core/ar_signing.py:canonical_intent_bytes`.
@@ -256,7 +268,14 @@ pub fn verify_intent(
     if raw.op != "run" {
         return Err("invalid_op");
     }
-    if raw.ttl_seconds != 0 {
+    let isolate_apply = raw.action == "isolate_host" && raw.target != ISOLATION_REVERT_TARGET;
+    if isolate_apply {
+        if !(MIN_ISOLATION_TTL_SECONDS as i64..=MAX_ISOLATION_TTL_SECONDS as i64)
+            .contains(&raw.ttl_seconds)
+        {
+            return Err("invalid_ttl");
+        }
+    } else if raw.ttl_seconds != 0 {
         return Err("invalid_ttl");
     }
     if !raw.dispatch_lease_ref.is_empty() {
@@ -299,6 +318,24 @@ pub fn verify_intent(
         "inspect_iis_and_httpsys" => {
             let target = validate_inspect_iis_target(&raw.target)?;
             CompiledAction::InspectIisAndHttpSys(target)
+        }
+        "kill_process_tree" => {
+            let (pid, create_time_100ns) = validate_kill_process_tree_target(&raw.target)?;
+            CompiledAction::KillProcessTree {
+                pid,
+                create_time_100ns,
+            }
+        }
+        "isolate_host" => {
+            validate_isolate_host_target(&raw.target)?;
+            let revert = raw.target == ISOLATION_REVERT_TARGET;
+            if !revert && raw.target != format!("agent:{}", raw.agent_id) {
+                return Err("target_agent_mismatch");
+            }
+            CompiledAction::IsolateHost {
+                ttl_seconds: raw.ttl_seconds as u32,
+                revert,
+            }
         }
         _ => return Err("unsupported_action"),
     };
@@ -390,4 +427,137 @@ pub fn verify_intent(
         key_id: raw.key_id.clone(),
         intent_sha256,
     })
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+    use crate::nonce::MemoryNonceStore;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    const TENANT: &str = "31c8b72d-1a66-4951-ae0d-d673ee5728ca";
+    const MANAGER: &str = "wazuh-primary";
+    const EXEC: &str = "11111111-1111-1111-1111-111111111111";
+
+    fn identity() -> LocalAgentIdentity {
+        LocalAgentIdentity::parse_client_keys(
+            "007 test-host 192.0.2.10 00112233445566778899aabbccddeeff",
+        )
+        .expect("identity")
+    }
+
+    fn signed(
+        identity: &LocalAgentIdentity,
+        action: &str,
+        target: &str,
+        ttl_seconds: i64,
+    ) -> (RawArIntent, PinnedKey) {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pinned = PinnedKey::from_raw(sk.verifying_key().to_bytes());
+        let enrollment_ref = identity
+            .compute_incarnation_ref(TENANT, MANAGER)
+            .expect("enrollment");
+        let mut raw = RawArIntent {
+            v: 1,
+            action: action.to_string(),
+            op: "run".to_string(),
+            target: target.to_string(),
+            tenant_uuid: TENANT.to_string(),
+            wazuh_instance_id: MANAGER.to_string(),
+            enrollment_ref,
+            agent_id: identity.agent_id.clone(),
+            execution_id: EXEC.to_string(),
+            dispatch_lease_ref: String::new(),
+            expected_state: String::new(),
+            nonce: "a".repeat(32),
+            issued_at: 1_000,
+            expires_at: 1_120,
+            ttl_seconds,
+            key_id: pinned.key_id.clone(),
+            sig: String::new(),
+        };
+        let sig = sk.sign(&canonical_intent_bytes(&raw));
+        raw.sig = BASE64.encode(sig.to_bytes());
+        (raw, pinned)
+    }
+
+    fn verify(raw: &RawArIntent, pinned: &PinnedKey) -> Result<VerifiedIntent, &'static str> {
+        let identity = identity();
+        let mut nonces = MemoryNonceStore::default();
+        verify_intent(
+            raw,
+            &OuterEchoes::default(),
+            std::slice::from_ref(pinned),
+            &identity,
+            &mut nonces,
+            1_000,
+        )
+    }
+
+    #[test]
+    fn kill_and_isolate_intents_compile_and_verify() {
+        let id = identity();
+        let (kill, pinned) = signed(
+            &id,
+            "kill_process_tree",
+            "pid=500,create_time_100ns=1234",
+            0,
+        );
+        let verified = verify(&kill, &pinned).expect("kill");
+        assert_eq!(
+            verified.action,
+            CompiledAction::KillProcessTree {
+                pid: 500,
+                create_time_100ns: 1234
+            }
+        );
+        let (iso, pinned) = signed(&id, "isolate_host", "agent:007", 60);
+        let verified = verify(&iso, &pinned).expect("isolate");
+        assert_eq!(
+            verified.action,
+            CompiledAction::IsolateHost {
+                ttl_seconds: 60,
+                revert: false
+            }
+        );
+        let (revert, pinned) = signed(&id, "isolate_host", "revert", 0);
+        let verified = verify(&revert, &pinned).expect("revert");
+        assert_eq!(
+            verified.action,
+            CompiledAction::IsolateHost {
+                ttl_seconds: 0,
+                revert: true
+            }
+        );
+    }
+
+    #[test]
+    fn containment_targets_and_ttl_are_closed() {
+        let id = identity();
+        let cases = [
+            ("isolate_host", "agent:007", 30, "invalid_ttl"),
+            ("isolate_host", "agent:007", 3_601, "invalid_ttl"),
+            ("isolate_host", "agent:008", 60, "target_agent_mismatch"),
+            ("isolate_host", "agent:0", 60, "invalid_target"),
+            (
+                "kill_process_tree",
+                "pid=0,create_time_100ns=1",
+                0,
+                "invalid_target",
+            ),
+            (
+                "kill_process_tree",
+                "pid=500,create_time_100ns=1234",
+                60,
+                "invalid_ttl",
+            ),
+            ("kill_process_tree", "pid=500", 0, "invalid_target"),
+        ];
+        for (action, target, ttl, expected) in cases {
+            let (raw, pinned) = signed(&id, action, target, ttl);
+            assert_eq!(verify(&raw, &pinned).unwrap_err(), expected, "{target}");
+        }
+    }
 }
