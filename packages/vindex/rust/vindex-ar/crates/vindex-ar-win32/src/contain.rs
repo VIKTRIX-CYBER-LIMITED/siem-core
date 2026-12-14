@@ -591,7 +591,7 @@ mod posix {
         )
     }
 
-    fn nft_script(rule_group: &str, manager_ips: &[String]) -> Result<String, &'static str> {
+    pub(super) fn nft_script(rule_group: &str, manager_ips: &[String]) -> Result<String, &'static str> {
         let mut v4: Vec<String> = Vec::new();
         let mut v6: Vec<String> = Vec::new();
         for raw in manager_ips {
@@ -692,3 +692,27 @@ pub use posix::{
     process_ancestors, process_create_time_100ns, resume_process, revert_isolation,
     suspend_process_fenced, terminate_process_fenced,
 };
+
+#[cfg(all(test, not(windows)))]
+mod posix_tests {
+    use super::posix::nft_script;
+
+    #[test]
+    fn nft_script_allows_manager_dns_and_dhcp_then_drops() {
+        let script = nft_script(
+            "vindex-isolate-0011aabb",
+            &["192.0.2.10".to_string(), "2001:db8::1".to_string()],
+        )
+        .expect("script");
+        assert!(script.contains("table inet vindex_iso_0011aabb"));
+        assert!(script.contains("ip daddr { 192.0.2.10 } accept"));
+        assert!(script.contains("ip6 daddr { 2001:db8::1 } accept"));
+        assert!(script.contains("udp dport 53 accept"));
+        assert!(script.contains("tcp dport 53 accept"));
+        assert!(script.contains("udp sport 68 udp dport 67 accept"));
+        assert!(script.trim_end().ends_with('}'));
+        assert!(script.contains("    drop\n"));
+        assert!(nft_script("x", &[]).is_err());
+        assert!(nft_script("x", &["not-an-ip".to_string()]).is_err());
+    }
+}
