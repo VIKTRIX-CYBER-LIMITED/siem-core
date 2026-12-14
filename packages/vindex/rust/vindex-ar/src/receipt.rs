@@ -188,6 +188,8 @@ pub struct ArReceiptBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub create_time_100ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_pids: Option<Vec<u32>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub isolation: Option<IsolationReceipt>,
@@ -317,6 +319,7 @@ impl ArReceiptBody {
             signature_status: None,
             signer: None,
             create_time_100ns: None,
+            op: None,
             failed_pids: None,
             isolation: None,
             modules: None,

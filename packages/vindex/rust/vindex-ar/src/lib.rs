@@ -694,6 +694,9 @@ fn run_isolate_host(
             let status = if revert { "reverted" } else { "applied" };
             let mut body = verified_body(verified, alert_id, "isolate_host", true, status);
             body.ocsf_class_uids = vec![7003];
+            if revert {
+                body.op = Some("revert".to_string());
+            }
             body.isolation = Some(receipt_isolation(receipt));
             finish_outcome(0, true, None, body, hmac_key)
         }
