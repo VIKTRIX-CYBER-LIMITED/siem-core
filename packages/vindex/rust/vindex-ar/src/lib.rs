@@ -277,8 +277,30 @@ impl EndpointHost for NativeEndpointHost {
         state_path: &std::path::Path,
     ) -> Result<(), &'static str> {
         let exe = std::env::current_exe().map_err(|_| "watchdog_unavailable")?;
+        // Run the watchdog from a copy. A watchdog executing the installed `vindex-ar.exe`
+        // holds the image open and blocks a WPK/installer upgrade until its deadline (up to
+        // one hour). The copy lives beside the state file and is removed best-effort on the
+        // next apply once it is no longer running.
+        if let Some(dir) = state_path.parent() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with("vindex-ar-watchdog-") {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+        let name = if cfg!(windows) {
+            format!("vindex-ar-watchdog-{}.exe", std::process::id())
+        } else {
+            format!("vindex-ar-watchdog-{}", std::process::id())
+        };
+        let watchdog = state_path.with_file_name(name);
+        std::fs::copy(&exe, &watchdog).map_err(|_| "watchdog_unavailable")?;
         let deadline = revert_at.to_string();
-        spawn_detached(&exe, state_path, &deadline)
+        spawn_detached(&watchdog, state_path, &deadline)
     }
 
     fn recover_expired_isolation(
