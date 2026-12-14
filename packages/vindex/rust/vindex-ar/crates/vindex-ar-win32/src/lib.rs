@@ -6,6 +6,7 @@
 #![cfg_attr(windows, deny(unsafe_code))]
 
 mod authenticode;
+mod collect_posture_types;
 mod file_walk;
 mod harden;
 mod hunt_os;
@@ -17,6 +18,8 @@ mod reg_bounds;
 #[cfg(windows)]
 mod util;
 #[cfg(windows)]
+mod win_collect_posture;
+#[cfg(windows)]
 mod win_hunt;
 #[cfg(windows)]
 mod win_posture;
@@ -27,10 +30,14 @@ mod win_wmi;
 mod xml_allowlist;
 
 pub use authenticode::{verify_authenticode, AuthenticodeInfo};
+pub use collect_posture_types::{
+    nt_device_path_to_dos, CollectPostureSnapshot, FileCacheKey, PostureAutorunRaw, PosturePortRaw,
+    PostureServiceRaw,
+};
 pub use file_walk::{
     atomic_replace_file, lock_file_exclusive, normalize_final_dos_path, open_verified_disk_file,
-    read_zone_identifier_from_handle, split_local_drive_path, walk_verified_path, ComponentFs,
-    HandleMetadata,
+    open_verified_disk_file_metadata, read_zone_identifier_from_handle, split_local_drive_path,
+    walk_verified_path, ComponentFs, HandleMetadata, VerifiedMetadataCache,
 };
 pub use harden::harden_process;
 pub use hunt_os::{
@@ -86,6 +93,29 @@ pub use xml_allowlist::{
     parse_iis_application_host_xml, parse_iis_site_web_config_xml, parse_scheduled_task_xml,
     ParsedIisConfig, ParsedIisModule, ParsedTaskXml,
 };
+
+#[cfg(windows)]
+pub use win_collect_posture::{
+    collect_posture_inventory, query_file_cache_key, trim_process_working_set,
+};
+
+#[cfg(not(windows))]
+pub fn collect_posture_inventory(
+    _include_services: bool,
+    _include_listening_ports: bool,
+    _include_autoruns: bool,
+    _deadline: std::time::Instant,
+) -> Result<CollectPostureSnapshot, &'static str> {
+    Err("windows_only_action")
+}
+
+#[cfg(not(windows))]
+pub fn query_file_cache_key(_file: &std::fs::File) -> Option<FileCacheKey> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn trim_process_working_set() {}
 
 #[cfg(windows)]
 pub use win_posture::{collect_iis_and_httpsys, collect_persistence_inventory};

@@ -9,7 +9,78 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vindex_ar::client_keys::LocalAgentIdentity;
 use vindex_ar::nonce::FileNonceStore;
 use vindex_ar::pinned_keys::{compiled_pinned_keys, PinnedKey};
-use vindex_ar::{execute_stdin_line, NativeEndpointHost, MAX_STDIN_BYTES};
+use vindex_ar::{execute_stdin_line, EndpointHost, NativeEndpointHost, MAX_STDIN_BYTES};
+
+struct MainEndpointHost {
+    pe_cache_path: PathBuf,
+    meta_cache: std::cell::RefCell<vindex_ar_win32::VerifiedMetadataCache>,
+}
+
+impl EndpointHost for MainEndpointHost {
+    fn open_verified_file(
+        &self,
+        canonical_target: &str,
+    ) -> Result<(std::fs::File, String), &'static str> {
+        NativeEndpointHost.open_verified_file(canonical_target)
+    }
+
+    fn read_zone_identifier(&self, open_file: &std::fs::File) -> Option<String> {
+        NativeEndpointHost.read_zone_identifier(open_file)
+    }
+
+    fn verify_authenticode(
+        &self,
+        path: &str,
+        open_handle: Option<&std::fs::File>,
+    ) -> vindex_ar_win32::AuthenticodeInfo {
+        NativeEndpointHost.verify_authenticode(path, open_handle)
+    }
+
+    fn lookup_tcp_owner(
+        &self,
+        target_ip: std::net::IpAddr,
+    ) -> Result<Option<vindex_ar_win32::TcpOwner>, &'static str> {
+        NativeEndpointHost.lookup_tcp_owner(target_ip)
+    }
+
+    fn enumerate_process_modules(
+        &self,
+        pid: u32,
+        create_time_100ns: u64,
+    ) -> Result<vindex_ar_win32::ProcessModulesSnapshot, &'static str> {
+        NativeEndpointHost.enumerate_process_modules(pid, create_time_100ns)
+    }
+
+    fn snapshot_process_tree(
+        &self,
+        pid: u32,
+        max_depth: u8,
+        max_procs: usize,
+    ) -> Result<vindex_ar_win32::ProcessTreeSnapshot, &'static str> {
+        NativeEndpointHost.snapshot_process_tree(pid, max_depth, max_procs)
+    }
+
+    fn list_sockets_for_pids(
+        &self,
+        pids: &[u32],
+        max_sockets: usize,
+    ) -> Result<(Vec<vindex_ar_win32::ProcessSocket>, bool), &'static str> {
+        NativeEndpointHost.list_sockets_for_pids(pids, max_sockets)
+    }
+
+    fn pe_cache_path(&self) -> Option<PathBuf> {
+        Some(self.pe_cache_path.clone())
+    }
+
+    fn query_verified_file_cache_key(
+        &self,
+        canonical_target: &str,
+    ) -> Result<(vindex_ar_win32::FileCacheKey, String), &'static str> {
+        self.meta_cache
+            .borrow_mut()
+            .query_cache_key(canonical_target)
+    }
+}
 
 // Must remain strictly greater than every action's soft deadline
 // (`PERSISTENCE_DEADLINE_SECS = 30`, `HUNT_DEADLINE_SECS = 20`) and below Wazuh execd's 60s timeout.
@@ -37,7 +108,7 @@ fn read_bounded_stdin_line() -> Result<String, &'static str> {
     Ok(line)
 }
 
-fn default_agent_paths() -> (PathBuf, PathBuf, PathBuf) {
+fn default_agent_paths() -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     // Installed layout: <ossec-agent>\active-response\bin\vindex-ar.exe
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
@@ -46,6 +117,7 @@ fn default_agent_paths() -> (PathBuf, PathBuf, PathBuf) {
     (
         agent_root.join("client.keys"),
         ar_dir.join("state").join("nonces.v1"),
+        ar_dir.join("state").join("pe_sig_cache.v1"),
         ar_dir.join("active-responses.log"),
     )
 }
@@ -71,6 +143,7 @@ struct RuntimeConfig {
     pinned_keys: Vec<PinnedKey>,
     client_keys_path: PathBuf,
     nonce_store_path: PathBuf,
+    pe_cache_path: PathBuf,
     receipt_out_path: PathBuf,
     now_unix: i64,
     verify_only: bool,
@@ -78,7 +151,8 @@ struct RuntimeConfig {
 
 #[cfg(not(feature = "lab-cli"))]
 fn load_runtime_config() -> Result<RuntimeConfig, String> {
-    let (client_keys_path, nonce_store_path, receipt_out_path) = default_agent_paths();
+    let (client_keys_path, nonce_store_path, pe_cache_path, receipt_out_path) =
+        default_agent_paths();
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -87,6 +161,7 @@ fn load_runtime_config() -> Result<RuntimeConfig, String> {
         pinned_keys: compiled_pinned_keys(),
         client_keys_path,
         nonce_store_path,
+        pe_cache_path,
         receipt_out_path,
         now_unix,
         verify_only: false,
@@ -95,7 +170,8 @@ fn load_runtime_config() -> Result<RuntimeConfig, String> {
 
 #[cfg(feature = "lab-cli")]
 fn load_runtime_config() -> Result<RuntimeConfig, String> {
-    let (mut client_keys_path, mut nonce_store_path, mut receipt_out_path) = default_agent_paths();
+    let (mut client_keys_path, mut nonce_store_path, mut pe_cache_path, mut receipt_out_path) =
+        default_agent_paths();
     let mut pinned_keys = compiled_pinned_keys();
     let mut now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -127,6 +203,9 @@ fn load_runtime_config() -> Result<RuntimeConfig, String> {
             "--nonce-store" => {
                 nonce_store_path = PathBuf::from(args.next().ok_or("missing --nonce-store value")?);
             }
+            "--pe-cache" => {
+                pe_cache_path = PathBuf::from(args.next().ok_or("missing --pe-cache value")?);
+            }
             "--receipt-out" => {
                 receipt_out_path = PathBuf::from(args.next().ok_or("missing --receipt-out value")?);
             }
@@ -145,6 +224,7 @@ fn load_runtime_config() -> Result<RuntimeConfig, String> {
         pinned_keys,
         client_keys_path,
         nonce_store_path,
+        pe_cache_path,
         receipt_out_path,
         now_unix,
         verify_only,
@@ -173,7 +253,10 @@ fn main() {
 
     let identity = LocalAgentIdentity::from_file(&cfg.client_keys_path);
     let mut nonce_store = FileNonceStore::new(cfg.nonce_store_path);
-    let host = NativeEndpointHost;
+    let host = MainEndpointHost {
+        pe_cache_path: cfg.pe_cache_path,
+        meta_cache: std::cell::RefCell::new(vindex_ar_win32::VerifiedMetadataCache::new()),
+    };
 
     let outcome = execute_stdin_line(
         &raw_line,

@@ -10,6 +10,7 @@ pub const MAX_HUNT_EXTRA_ROOTS: usize = 4;
 pub const MAX_HUNT_ROOT_LEN: usize = 180;
 pub const MAX_PERSISTENCE_TARGET_LEN: usize = 64;
 pub const MAX_IIS_TARGET_LEN: usize = 64;
+pub const MAX_COLLECT_POSTURE_TARGET_LEN: usize = 256;
 pub const MIN_TREE_MAX_DEPTH: u8 = 1;
 pub const MAX_TREE_MAX_DEPTH: u8 = 4;
 pub const MIN_IIS_MAX_SITES: u8 = 1;
@@ -25,6 +26,16 @@ pub struct InventoryPersistenceTarget {
 pub struct InspectIisTarget {
     pub include_signed_modules: bool,
     pub max_sites: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectPostureTarget {
+    pub include_services: bool,
+    pub include_listening_ports: bool,
+    pub include_autoruns: bool,
+    pub known_services_sha256: Option<String>,
+    pub known_ports_sha256: Option<String>,
+    pub known_autoruns_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -575,5 +586,88 @@ pub fn validate_inspect_iis_target(raw: &str) -> Result<InspectIisTarget, &'stat
     Ok(InspectIisTarget {
         include_signed_modules,
         max_sites,
+    })
+}
+
+fn parse_opt_lower_sha256(raw: &str) -> Result<Option<String>, &'static str> {
+    if raw == "-" {
+        return Ok(None);
+    }
+    if raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(Some(raw.to_string()))
+    } else {
+        Err("invalid_target")
+    }
+}
+
+/// Strictly validate canonical `collect_posture` target:
+/// `kinds=<sorted '+'-joined subset of autoruns|listening_ports|services>,s=<64hex|->,p=<64hex|->,a=<64hex|->`
+pub fn validate_collect_posture_target(raw: &str) -> Result<CollectPostureTarget, &'static str> {
+    if raw.is_empty() {
+        return Err("missing_target");
+    }
+    if raw.len() > MAX_COLLECT_POSTURE_TARGET_LEN {
+        return Err("target_oversized");
+    }
+    if raw != raw.trim() {
+        return Err("non_canonical_target");
+    }
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 4 {
+        return Err("invalid_target");
+    }
+    let kinds_raw = parts[0].strip_prefix("kinds=").ok_or("invalid_target")?;
+    let s_raw = parts[1].strip_prefix("s=").ok_or("invalid_target")?;
+    let p_raw = parts[2].strip_prefix("p=").ok_or("invalid_target")?;
+    let a_raw = parts[3].strip_prefix("a=").ok_or("invalid_target")?;
+
+    if kinds_raw.is_empty() {
+        return Err("invalid_posture_kinds");
+    }
+    let kind_tokens: Vec<&str> = kinds_raw.split('+').collect();
+    if kind_tokens.is_empty() || kind_tokens.len() > 3 {
+        return Err("invalid_posture_kinds");
+    }
+    let mut prev: Option<&str> = None;
+    let mut include_autoruns = false;
+    let mut include_listening_ports = false;
+    let mut include_services = false;
+    for tok in kind_tokens {
+        if let Some(p) = prev {
+            if tok <= p {
+                return Err("non_canonical_target");
+            }
+        }
+        prev = Some(tok);
+        match tok {
+            "autoruns" => include_autoruns = true,
+            "listening_ports" => include_listening_ports = true,
+            "services" => include_services = true,
+            _ => return Err("invalid_posture_kinds"),
+        }
+    }
+
+    let known_services_sha256 = parse_opt_lower_sha256(s_raw)?;
+    let known_ports_sha256 = parse_opt_lower_sha256(p_raw)?;
+    let known_autoruns_sha256 = parse_opt_lower_sha256(a_raw)?;
+
+    if (!include_services && known_services_sha256.is_some())
+        || (!include_listening_ports && known_ports_sha256.is_some())
+        || (!include_autoruns && known_autoruns_sha256.is_some())
+    {
+        return Err("non_canonical_target");
+    }
+
+    Ok(CollectPostureTarget {
+        include_services,
+        include_listening_ports,
+        include_autoruns,
+        known_services_sha256,
+        known_ports_sha256,
+        known_autoruns_sha256,
     })
 }

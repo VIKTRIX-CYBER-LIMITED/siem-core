@@ -2,10 +2,11 @@ use crate::client_keys::LocalAgentIdentity;
 use crate::nonce::{replay_digest, NonceStore};
 use crate::pinned_keys::{ct_str_eq, lookup_pinned_key, PinnedKey};
 use crate::target::{
-    validate_hash_file_target, validate_hunt_ioc_target, validate_inspect_iis_target,
-    validate_inspect_process_modules_target, validate_inspect_process_tree_sockets_target,
-    validate_inventory_persistence_target, validate_investigate_ip_target, HuntQuery,
-    InspectIisTarget, InventoryPersistenceTarget,
+    validate_collect_posture_target, validate_hash_file_target, validate_hunt_ioc_target,
+    validate_inspect_iis_target, validate_inspect_process_modules_target,
+    validate_inspect_process_tree_sockets_target, validate_inventory_persistence_target,
+    validate_investigate_ip_target, CollectPostureTarget, HuntQuery, InspectIisTarget,
+    InventoryPersistenceTarget,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -33,6 +34,7 @@ pub enum CompiledAction {
     HuntIoc(HuntQuery),
     InventoryPersistence(InventoryPersistenceTarget),
     InspectIisAndHttpSys(InspectIisTarget),
+    CollectPosture(CollectPostureTarget),
 }
 
 impl CompiledAction {
@@ -45,6 +47,7 @@ impl CompiledAction {
             Self::HuntIoc(_) => "hunt_ioc",
             Self::InventoryPersistence(_) => "inventory_persistence",
             Self::InspectIisAndHttpSys(_) => "inspect_iis_and_httpsys",
+            Self::CollectPosture(_) => "collect_posture",
         }
     }
 }
@@ -299,6 +302,10 @@ pub fn verify_intent(
         "inspect_iis_and_httpsys" => {
             let target = validate_inspect_iis_target(&raw.target)?;
             CompiledAction::InspectIisAndHttpSys(target)
+        }
+        "collect_posture" => {
+            let target = validate_collect_posture_target(&raw.target)?;
+            CompiledAction::CollectPosture(target)
         }
         _ => return Err("unsupported_action"),
     };

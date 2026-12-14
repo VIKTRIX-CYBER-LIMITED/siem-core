@@ -1,18 +1,21 @@
 #![forbid(unsafe_code)]
 
 pub mod client_keys;
+pub mod collect_posture;
 pub mod envelope;
 pub mod hunt;
 pub mod hunt_walk;
 pub mod iis;
 pub mod inspect;
 pub mod nonce;
+pub mod pe_cache;
 pub mod pinned_keys;
 pub mod posture;
 pub mod receipt;
 pub mod target;
 
 use client_keys::LocalAgentIdentity;
+use collect_posture::run_collect_posture;
 use envelope::{verify_intent, CompiledAction, OuterEchoes, RawArIntent, VerifiedIntent};
 use hunt::{run_hunt_ioc, HuntLimits};
 use iis::run_inspect_iis_and_httpsys;
@@ -32,9 +35,10 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use vindex_ar_win32::{
-    AuthenticodeInfo, HuntDiscoveryResult, HuntPersistenceResult, HuntProcessEnumResult,
-    IisHttpSysSnapshot, PersistenceInventorySnapshot, PersistenceScopeKind, ProcessModulesSnapshot,
-    ProcessSocket, ProcessTreeSnapshot, TcpOwner,
+    AuthenticodeInfo, CollectPostureSnapshot, FileCacheKey, HuntDiscoveryResult,
+    HuntPersistenceResult, HuntProcessEnumResult, IisHttpSysSnapshot,
+    PersistenceInventorySnapshot, PersistenceScopeKind, ProcessModulesSnapshot, ProcessSocket,
+    ProcessTreeSnapshot, TcpOwner,
 };
 
 pub const MAX_STDIN_BYTES: usize = 65_536;
@@ -106,6 +110,36 @@ pub trait EndpointHost {
     ) -> Result<IisHttpSysSnapshot, &'static str> {
         vindex_ar_win32::collect_iis_and_httpsys(max_sites, deadline)
     }
+    fn collect_posture_inventory(
+        &self,
+        include_services: bool,
+        include_listening_ports: bool,
+        include_autoruns: bool,
+        deadline: Instant,
+    ) -> Result<CollectPostureSnapshot, &'static str> {
+        vindex_ar_win32::collect_posture_inventory(
+            include_services,
+            include_listening_ports,
+            include_autoruns,
+            deadline,
+        )
+    }
+    fn query_file_cache_key(&self, open_file: &File) -> Option<FileCacheKey> {
+        vindex_ar_win32::query_file_cache_key(open_file)
+    }
+    fn query_verified_file_cache_key(
+        &self,
+        canonical_target: &str,
+    ) -> Result<(FileCacheKey, String), &'static str> {
+        let (file, final_path) = self.open_verified_file(canonical_target)?;
+        let fkey = self
+            .query_file_cache_key(&file)
+            .ok_or("cache_key_unavailable")?;
+        Ok((fkey, final_path))
+    }
+    fn pe_cache_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 pub struct NativeEndpointHost;
@@ -113,6 +147,16 @@ pub struct NativeEndpointHost;
 impl EndpointHost for NativeEndpointHost {
     fn open_verified_file(&self, canonical_target: &str) -> Result<(File, String), &'static str> {
         vindex_ar_win32::open_verified_disk_file(canonical_target)
+    }
+
+    fn query_verified_file_cache_key(
+        &self,
+        canonical_target: &str,
+    ) -> Result<(FileCacheKey, String), &'static str> {
+        let (file, final_path) =
+            vindex_ar_win32::open_verified_disk_file_metadata(canonical_target)?;
+        let fkey = vindex_ar_win32::query_file_cache_key(&file).ok_or("cache_key_unavailable")?;
+        Ok((fkey, final_path))
     }
 
     fn read_zone_identifier(&self, open_file: &File) -> Option<String> {
@@ -459,6 +503,7 @@ pub fn execute_stdin_line(
         "hunt_ioc" => "hunt_ioc",
         "inventory_persistence" => "inventory_persistence",
         "inspect_iis_and_httpsys" => "inspect_iis_and_httpsys",
+        "collect_posture" => "collect_posture",
         _ => "unknown",
     };
 
@@ -544,6 +589,14 @@ pub fn execute_stdin_line(
                 body.include_signed_modules = Some(t.include_signed_modules);
                 body.max_sites = Some(t.max_sites);
             }
+            CompiledAction::CollectPosture(t) => {
+                if t.include_listening_ports {
+                    body.ocsf_class_uids.push(5012);
+                }
+                if t.include_services || t.include_autoruns {
+                    body.ocsf_class_uids.push(5022);
+                }
+            }
         }
         return finish_outcome(0, true, None, body, receipt_key.as_deref());
     }
@@ -603,6 +656,14 @@ pub fn execute_stdin_line(
             &echoes.alert_id,
             *target,
             host,
+            receipt_key.as_deref(),
+        ),
+        CompiledAction::CollectPosture(target) => run_collect_posture(
+            &verified,
+            &echoes.alert_id,
+            target,
+            host,
+            now_unix,
             receipt_key.as_deref(),
         ),
     }

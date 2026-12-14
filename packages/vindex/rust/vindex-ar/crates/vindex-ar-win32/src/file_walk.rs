@@ -140,11 +140,16 @@ pub fn walk_verified_path<F: ComponentFs>(
 
 #[cfg(windows)]
 mod imp {
-    use super::{walk_verified_path, ComponentFs, HandleMetadata};
+    use super::{
+        normalize_final_dos_path, split_local_drive_path, walk_verified_path, ComponentFs,
+        HandleMetadata,
+    };
+    use crate::collect_posture_types::FileCacheKey;
     use crate::util::{
         path_to_wide, query_final_dos_path, to_wide, to_wide_no_nul, unicode_string_for,
         OwnedWinHandle,
     };
+    use std::collections::BTreeMap;
     use std::fs::File;
     use std::io::{self, Read};
     use std::mem::{size_of, zeroed};
@@ -161,12 +166,13 @@ mod imp {
         STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, TRUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileAttributeTagInfo, GetDriveTypeW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFileType, LockFileEx, MoveFileExW,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK, LOCKFILE_EXCLUSIVE_LOCK,
+        CreateFileW, FileAttributeTagInfo, FileBasicInfo, GetDriveTypeW,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, LockFileEx,
+        MoveFileExW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK, LOCKFILE_EXCLUSIVE_LOCK,
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, SYNCHRONIZE,
     };
     use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
@@ -174,7 +180,9 @@ mod imp {
 
     const DRIVE_FIXED: u32 = 3;
 
-    struct Win32ComponentFs;
+    struct Win32ComponentFs {
+        leaf_read_data: bool,
+    }
 
     impl ComponentFs for Win32ComponentFs {
         type Handle = OwnedWinHandle;
@@ -228,12 +236,14 @@ mod imp {
                 SecurityDescriptor: null(),
                 SecurityQualityOfService: null(),
             };
-            let desired_access = if is_leaf {
+            let desired_access = if is_leaf && self.leaf_read_data {
                 FILE_GENERIC_READ
+            } else if is_leaf {
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE
             } else {
                 FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
             };
-            let share_access = if is_leaf {
+            let share_access = if is_leaf && self.leaf_read_data {
                 FILE_SHARE_READ | FILE_SHARE_DELETE
             } else {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
@@ -333,8 +343,167 @@ mod imp {
     }
 
     pub fn open_verified_disk_file(canonical_target: &str) -> Result<(File, String), &'static str> {
-        let (handle, final_path) = walk_verified_path(&Win32ComponentFs, canonical_target)?;
+        let (handle, final_path) =
+            walk_verified_path(&Win32ComponentFs { leaf_read_data: true }, canonical_target)?;
         Ok((handle.into_file(), final_path))
+    }
+
+    /// Open a verified local disk file for metadata inspection only (`FILE_READ_ATTRIBUTES`,
+    /// zero `FILE_READ_DATA`), keeping full component-by-component `FILE_OPEN_REPARSE_POINT`
+    /// junction/symlink/volume-hop verification so `pe_sig_cache.v1` warm checks avoid
+    /// triggering AV data-read minifilter hooks on already-verified OS binaries.
+    pub fn open_verified_disk_file_metadata(
+        canonical_target: &str,
+    ) -> Result<(File, String), &'static str> {
+        let (handle, final_path) =
+            walk_verified_path(&Win32ComponentFs { leaf_read_data: false }, canonical_target)?;
+        Ok((handle.into_file(), final_path))
+    }
+
+    const MAX_CACHED_VERIFIED_DIRS: usize = 64;
+
+    /// Single-pass cache of verified non-reparse directory handles for `pe_sig_cache.v1`
+    /// warm lookups. Each parent directory is verified once from its fixed drive root with
+    /// `FILE_OPEN_REPARSE_POINT`, volume-serial equality, and canonical `final_dos_path`;
+    /// leaf files are then opened relative to the pinned parent handle with
+    /// `FILE_READ_ATTRIBUTES | SYNCHRONIZE` and `FILE_OPEN_REPARSE_POINT` (3 syscalls/file).
+    #[derive(Default)]
+    pub struct VerifiedMetadataCache {
+        dirs: BTreeMap<String, (OwnedWinHandle, u32)>,
+    }
+
+    impl VerifiedMetadataCache {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        #[allow(unsafe_code)]
+        fn ensure_verified_dir(
+            &mut self,
+            drive_root: &str,
+            dir_segments: &[&str],
+        ) -> Result<&(OwnedWinHandle, u32), &'static str> {
+            let mut key = drive_root.to_ascii_lowercase();
+            for (i, seg) in dir_segments.iter().enumerate() {
+                if i > 0 {
+                    key.push('\\');
+                }
+                key.push_str(&seg.to_ascii_lowercase());
+            }
+            if !self.dirs.contains_key(&key) {
+                let fs = Win32ComponentFs {
+                    leaf_read_data: false,
+                };
+                fs.check_fixed_drive(drive_root)?;
+                let mut current = fs.open_root_no_reparse(drive_root)?;
+                let root_meta = fs.inspect_handle(&current)?;
+                if !root_meta.is_disk
+                    || !root_meta.is_directory
+                    || root_meta.is_reparse_point
+                    || root_meta.volume_serial == 0
+                {
+                    return Err("reparse_or_volume_denied");
+                }
+                let root_vol = root_meta.volume_serial;
+                let mut expected_prefix = drive_root.to_string();
+                for (i, seg) in dir_segments.iter().enumerate() {
+                    let next = fs.open_child_relative_no_reparse(&current, seg, false)?;
+                    let meta = fs.inspect_handle(&next)?;
+                    if !meta.is_disk
+                        || !meta.is_directory
+                        || meta.is_reparse_point
+                        || meta.volume_serial != root_vol
+                    {
+                        return Err("reparse_or_volume_denied");
+                    }
+                    if i > 0 {
+                        expected_prefix.push('\\');
+                    }
+                    expected_prefix.push_str(seg);
+                    let norm = normalize_final_dos_path(&meta.final_dos_path)?;
+                    if !norm
+                        .trim_end_matches('\\')
+                        .eq_ignore_ascii_case(expected_prefix.trim_end_matches('\\'))
+                    {
+                        return Err("reparse_target_mismatch");
+                    }
+                    current = next;
+                }
+                if self.dirs.len() >= MAX_CACHED_VERIFIED_DIRS {
+                    if let Some(first) = self.dirs.keys().next().cloned() {
+                        self.dirs.remove(&first);
+                    }
+                }
+                self.dirs.insert(key.clone(), (current, root_vol));
+            }
+            self.dirs.get(&key).ok_or("open_failed")
+        }
+
+        #[allow(unsafe_code)]
+        pub fn query_cache_key(
+            &mut self,
+            canonical_target: &str,
+        ) -> Result<(FileCacheKey, String), &'static str> {
+            let (drive_root, segments) = split_local_drive_path(canonical_target)?;
+            let leaf = *segments.last().ok_or("path_denied")?;
+            if leaf.contains('~') {
+                let (file, final_path) = open_verified_disk_file_metadata(canonical_target)?;
+                let fkey =
+                    crate::win_collect_posture::query_file_cache_key(&file).ok_or("open_failed")?;
+                return Ok((fkey, final_path));
+            }
+            let dir_segments = &segments[..segments.len() - 1];
+            let fs = Win32ComponentFs {
+                leaf_read_data: false,
+            };
+            let (parent_handle, parent_vol) = self.ensure_verified_dir(drive_root, dir_segments)?;
+            let parent_vol = *parent_vol;
+            let leaf_handle = fs.open_child_relative_no_reparse(parent_handle, leaf, true)?;
+            let raw = leaf_handle.0;
+            unsafe {
+                if GetFileType(raw) != FILE_TYPE_DISK {
+                    return Err("not_a_file");
+                }
+                let mut basic: FILE_BASIC_INFO = zeroed();
+                if GetFileInformationByHandleEx(
+                    raw,
+                    FileBasicInfo,
+                    (&raw mut basic).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                ) == 0
+                {
+                    return Err("open_failed");
+                }
+                if (basic.FileAttributes
+                    & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                    != 0
+                {
+                    return Err("reparse_or_dir_denied");
+                }
+                let mut info: BY_HANDLE_FILE_INFORMATION = zeroed();
+                if GetFileInformationByHandle(raw, &mut info) == 0 {
+                    return Err("open_failed");
+                }
+                if info.dwVolumeSerialNumber != parent_vol
+                    || (info.dwFileAttributes
+                        & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                        != 0
+                {
+                    return Err("reparse_or_volume_denied");
+                }
+                let file_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+                Ok((
+                    FileCacheKey {
+                        volume_serial: info.dwVolumeSerialNumber,
+                        file_index_hi: info.nFileIndexHigh,
+                        file_index_lo: info.nFileIndexLow,
+                        file_size,
+                        change_time_100ns: basic.ChangeTime,
+                    },
+                    canonical_target.to_string(),
+                ))
+            }
+        }
     }
 
     /// Open `:Zone.Identifier:$DATA` strictly relative to an already-open,
@@ -440,11 +609,34 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use crate::collect_posture_types::FileCacheKey;
     use std::fs::File;
     use std::io;
     use std::path::Path;
 
+    #[derive(Default)]
+    pub struct VerifiedMetadataCache;
+
+    impl VerifiedMetadataCache {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn query_cache_key(
+            &mut self,
+            _canonical_target: &str,
+        ) -> Result<(FileCacheKey, String), &'static str> {
+            Err("windows_only_action")
+        }
+    }
+
     pub fn open_verified_disk_file(_canonical_target: &str) -> Result<(File, String), &'static str> {
+        Err("windows_only_action")
+    }
+
+    pub fn open_verified_disk_file_metadata(
+        _canonical_target: &str,
+    ) -> Result<(File, String), &'static str> {
         Err("windows_only_action")
     }
 
@@ -463,5 +655,5 @@ mod imp {
 
 pub use imp::{
     atomic_replace_file, lock_file_exclusive, open_verified_disk_file,
-    read_zone_identifier_from_handle,
+    open_verified_disk_file_metadata, read_zone_identifier_from_handle, VerifiedMetadataCache,
 };

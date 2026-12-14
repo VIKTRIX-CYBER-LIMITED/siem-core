@@ -446,6 +446,223 @@ mod imp {
         true
     }
 
+    #[allow(unsafe_code)]
+    fn collect_all_listen_tcp_v4(
+        out: &mut Vec<ProcessSocket>,
+        cap: usize,
+        truncated: &mut bool,
+    ) -> bool {
+        let Ok((buf, used)) = fetch_tcp_table_aligned(AF_INET as u32) else {
+            *truncated = true;
+            return false;
+        };
+        if used < size_of::<u32>() || buf.is_empty() {
+            return true;
+        }
+        let max_rows = used.saturating_sub(size_of::<u32>()) / size_of::<MIB_TCPROW_OWNER_PID>();
+        let reported = buf[0] as usize;
+        if reported > max_rows {
+            *truncated = true;
+        }
+        let n = reported.min(max_rows);
+        if n == 0 {
+            return true;
+        }
+        let rows = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), n)
+        };
+        for row in rows {
+            if row.dwState != MIB_TCP_STATE_LISTEN as u32 {
+                continue;
+            }
+            if out.len() >= cap {
+                *truncated = true;
+                return true;
+            }
+            out.push(ProcessSocket {
+                pid: row.dwOwningPid,
+                protocol: "tcp",
+                ip_version: 4,
+                local_ip: Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()).to_string(),
+                local_port: ntohs_u32(row.dwLocalPort),
+                remote_ip: None,
+                remote_port: None,
+                state: "LISTEN",
+                state_id: 10,
+                direction_id: 1,
+            });
+        }
+        true
+    }
+
+    #[allow(unsafe_code)]
+    fn collect_all_listen_tcp_v6(
+        out: &mut Vec<ProcessSocket>,
+        cap: usize,
+        truncated: &mut bool,
+    ) -> bool {
+        let Ok((buf, used)) = fetch_tcp_table_aligned(AF_INET6 as u32) else {
+            *truncated = true;
+            return false;
+        };
+        if used < size_of::<u32>() || buf.is_empty() {
+            return true;
+        }
+        let max_rows = used.saturating_sub(size_of::<u32>()) / size_of::<MIB_TCP6ROW_OWNER_PID>();
+        let reported = buf[0] as usize;
+        if reported > max_rows {
+            *truncated = true;
+        }
+        let n = reported.min(max_rows);
+        if n == 0 {
+            return true;
+        }
+        let rows = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_TCP6ROW_OWNER_PID>(), n)
+        };
+        for row in rows {
+            if row.dwState != MIB_TCP_STATE_LISTEN as u32 {
+                continue;
+            }
+            if out.len() >= cap {
+                *truncated = true;
+                return true;
+            }
+            out.push(ProcessSocket {
+                pid: row.dwOwningPid,
+                protocol: "tcp",
+                ip_version: 6,
+                local_ip: Ipv6Addr::from(row.ucLocalAddr).to_string(),
+                local_port: ntohs_u32(row.dwLocalPort),
+                remote_ip: None,
+                remote_port: None,
+                state: "LISTEN",
+                state_id: 10,
+                direction_id: 1,
+            });
+        }
+        true
+    }
+
+    #[allow(unsafe_code)]
+    fn collect_all_bound_udp_v4(
+        out: &mut Vec<ProcessSocket>,
+        cap: usize,
+        truncated: &mut bool,
+    ) -> bool {
+        let Ok((buf, used)) = fetch_udp_table_aligned(AF_INET as u32) else {
+            *truncated = true;
+            return false;
+        };
+        if used < size_of::<u32>() || buf.is_empty() {
+            return true;
+        }
+        let max_rows = used.saturating_sub(size_of::<u32>()) / size_of::<MIB_UDPROW_OWNER_PID>();
+        let reported = buf[0] as usize;
+        if reported > max_rows {
+            *truncated = true;
+        }
+        let n = reported.min(max_rows);
+        if n == 0 {
+            return true;
+        }
+        let rows = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_UDPROW_OWNER_PID>(), n)
+        };
+        for row in rows {
+            if out.len() >= cap {
+                *truncated = true;
+                return true;
+            }
+            out.push(ProcessSocket {
+                pid: row.dwOwningPid,
+                protocol: "udp",
+                ip_version: 4,
+                local_ip: Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()).to_string(),
+                local_port: ntohs_u32(row.dwLocalPort),
+                remote_ip: None,
+                remote_port: None,
+                state: "BOUND",
+                state_id: 99,
+                direction_id: 1,
+            });
+        }
+        true
+    }
+
+    #[allow(unsafe_code)]
+    fn collect_all_bound_udp_v6(
+        out: &mut Vec<ProcessSocket>,
+        cap: usize,
+        truncated: &mut bool,
+    ) -> bool {
+        let Ok((buf, used)) = fetch_udp_table_aligned(AF_INET6 as u32) else {
+            *truncated = true;
+            return false;
+        };
+        if used < size_of::<u32>() || buf.is_empty() {
+            return true;
+        }
+        let max_rows = used.saturating_sub(size_of::<u32>()) / size_of::<MIB_UDP6ROW_OWNER_PID>();
+        let reported = buf[0] as usize;
+        if reported > max_rows {
+            *truncated = true;
+        }
+        let n = reported.min(max_rows);
+        if n == 0 {
+            return true;
+        }
+        let rows = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_UDP6ROW_OWNER_PID>(), n)
+        };
+        for row in rows {
+            if out.len() >= cap {
+                *truncated = true;
+                return true;
+            }
+            out.push(ProcessSocket {
+                pid: row.dwOwningPid,
+                protocol: "udp",
+                ip_version: 6,
+                local_ip: Ipv6Addr::from(row.ucLocalAddr).to_string(),
+                local_port: ntohs_u32(row.dwLocalPort),
+                remote_ip: None,
+                remote_port: None,
+                state: "BOUND",
+                state_id: 99,
+                direction_id: 1,
+            });
+        }
+        true
+    }
+
+    pub(crate) fn list_all_listening_sockets(
+        max_sockets: usize,
+    ) -> Result<(Vec<ProcessSocket>, bool), &'static str> {
+        if max_sockets == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let mut out = Vec::new();
+        let mut truncated = false;
+        let mut ok_tables = 0u8;
+        if collect_all_listen_tcp_v4(&mut out, max_sockets, &mut truncated) {
+            ok_tables += 1;
+        }
+        if collect_all_listen_tcp_v6(&mut out, max_sockets, &mut truncated) {
+            ok_tables += 1;
+        }
+        if collect_all_bound_udp_v4(&mut out, max_sockets, &mut truncated) {
+            ok_tables += 1;
+        }
+        if collect_all_bound_udp_v6(&mut out, max_sockets, &mut truncated) {
+            ok_tables += 1;
+        }
+        if ok_tables == 0 {
+            return Err("socket_table_unavailable");
+        }
+        Ok((out, truncated))
+    }
+
     pub fn list_sockets_for_pids(
         pids: &[u32],
         max_sockets: usize,
@@ -493,4 +710,6 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use imp::list_all_listening_sockets;
 pub use imp::{list_sockets_for_pids, lookup_tcp_owner};

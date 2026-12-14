@@ -1,3 +1,4 @@
+use crate::collect_posture::PostureSnapshotReceipt;
 use crate::iis::{
     HttpSysSslBindingReceipt, HttpSysUrlAclReceipt, IisAppPoolReceipt, IisModuleReceipt,
     IisSiteReceipt,
@@ -18,6 +19,10 @@ type HmacSha256 = Hmac<Sha256>;
 pub const MAX_RECEIPT_PART_BYTES: usize = 16_384;
 pub const MAX_RECEIPT_PARTS: usize = 4;
 pub const MAX_RECEIPT_TOTAL_BYTES: usize = MAX_RECEIPT_PART_BYTES * MAX_RECEIPT_PARTS;
+pub const MAX_COLLECT_POSTURE_PART_BYTES: usize = 12_288;
+pub const MAX_COLLECT_POSTURE_PARTS: usize = 16;
+pub const MAX_COLLECT_POSTURE_TOTAL_BYTES: usize =
+    MAX_COLLECT_POSTURE_PART_BYTES * MAX_COLLECT_POSTURE_PARTS;
 pub const MAX_ZONE_ADS_BYTES: usize = 4_096;
 pub const MAX_CMDLINE_LEN: usize = 512;
 const MAX_URL_LEN: usize = 512;
@@ -262,6 +267,10 @@ pub struct ArReceiptBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub posture_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posture_snapshot: Option<PostureSnapshotReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -343,6 +352,8 @@ impl ArReceiptBody {
             ssl_bindings: None,
             listeners: None,
             posture_truncated: None,
+            elapsed_ms: None,
+            posture_snapshot: None,
             error: None,
         }
     }
@@ -750,13 +761,16 @@ fn signed_oversized_fallback(body: &ArReceiptBody, hmac_key: Option<&[u8; 32]>) 
     }
 }
 
-/// Maximum raw canonical JSON payload bytes that fit across `MAX_RECEIPT_PARTS` chunks
+/// Maximum raw canonical JSON payload bytes that fit across `max_parts` chunks
 /// for a given envelope header overhead and per-part byte ceiling.
-pub fn max_chunked_payload_bytes(
+pub fn max_chunked_payload_bytes_with_limits(
     body: &ArReceiptBody,
     has_hmac: bool,
     max_part_bytes: usize,
+    max_parts: usize,
 ) -> usize {
+    let parts_cap = max_parts.clamp(1, MAX_COLLECT_POSTURE_PARTS);
+    let total_cap = max_part_bytes.saturating_mul(parts_cap);
     let probe_body = ChunkedReceiptPartBody {
         vindex_ar_v: body.vindex_ar_v,
         soc_ar: body.soc_ar.clone(),
@@ -767,8 +781,8 @@ pub fn max_chunked_payload_bytes(
         alert_id: body.alert_id.clone(),
         nonce: body.nonce.clone(),
         intent_sha256: body.intent_sha256.clone(),
-        part_index: (MAX_RECEIPT_PARTS - 1) as u8,
-        part_count: MAX_RECEIPT_PARTS as u8,
+        part_index: (parts_cap - 1) as u8,
+        part_count: parts_cap as u8,
         payload_sha256: "0".repeat(64),
         payload_chunk_b64: String::new(),
     };
@@ -789,20 +803,31 @@ pub fn max_chunked_payload_bytes(
     }
     let avail_b64 = max_part_bytes - overhead;
     let raw_per_part = (avail_b64 / 4) * 3;
-    raw_per_part
-        .saturating_mul(MAX_RECEIPT_PARTS)
+    raw_per_part.saturating_mul(parts_cap).min(total_cap)
+}
+
+/// Maximum raw canonical JSON payload bytes that fit across `MAX_RECEIPT_PARTS` chunks
+/// for a given envelope header overhead and per-part byte ceiling.
+pub fn max_chunked_payload_bytes(
+    body: &ArReceiptBody,
+    has_hmac: bool,
+    max_part_bytes: usize,
+) -> usize {
+    max_chunked_payload_bytes_with_limits(body, has_hmac, max_part_bytes, MAX_RECEIPT_PARTS)
         .min(MAX_RECEIPT_TOTAL_BYTES)
 }
 
-/// Serialize one receipt into `1..=4` HMAC-signed JSON lines, each strictly
-/// `<= max_part_bytes` (capped at `MAX_RECEIPT_PART_BYTES = 16 KiB` and
-/// `MAX_RECEIPT_TOTAL_BYTES = 64 KiB` across `MAX_RECEIPT_PARTS = 4` parts).
-pub fn serialize_receipt_parts_bounded(
+/// Serialize one receipt into `1..=max_parts` HMAC-signed JSON lines, each strictly
+/// `<= max_part_bytes`.
+pub fn serialize_receipt_parts_with_limits(
     mut body: ArReceiptBody,
     hmac_key: Option<&[u8; 32]>,
     max_part_bytes: usize,
+    max_parts: usize,
 ) -> Vec<String> {
     let part_cap = max_part_bytes.min(MAX_RECEIPT_PART_BYTES);
+    let parts_cap = max_parts.clamp(1, MAX_COLLECT_POSTURE_PARTS);
+    let total_cap = part_cap.saturating_mul(parts_cap);
     body.part_index = 0;
     body.part_count = 1;
 
@@ -820,17 +845,18 @@ pub fn serialize_receipt_parts_bounded(
     }
 
     let payload_bytes = canonical_body.as_bytes();
-    let max_raw_total = max_chunked_payload_bytes(&body, hmac_key.is_some(), part_cap);
+    let max_raw_total =
+        max_chunked_payload_bytes_with_limits(&body, hmac_key.is_some(), part_cap, parts_cap);
     if max_raw_total == 0 || payload_bytes.len() > max_raw_total {
         return vec![signed_oversized_fallback(&body, hmac_key)];
     }
 
-    let raw_per_part = max_raw_total / MAX_RECEIPT_PARTS;
+    let raw_per_part = max_raw_total / parts_cap;
     if raw_per_part == 0 {
         return vec![signed_oversized_fallback(&body, hmac_key)];
     }
     let chunks: Vec<&[u8]> = payload_bytes.chunks(raw_per_part).collect();
-    if chunks.len() < 2 || chunks.len() > MAX_RECEIPT_PARTS {
+    if chunks.len() < 2 || chunks.len() > parts_cap {
         return vec![signed_oversized_fallback(&body, hmac_key)];
     }
 
@@ -867,13 +893,24 @@ pub fn serialize_receipt_parts_bounded(
             return vec![signed_oversized_fallback(&body, hmac_key)];
         };
         total_wire_bytes = total_wire_bytes.saturating_add(part_encoded.len());
-        if part_encoded.len() > part_cap || total_wire_bytes > MAX_RECEIPT_TOTAL_BYTES {
+        if part_encoded.len() > part_cap || total_wire_bytes > total_cap {
             return vec![signed_oversized_fallback(&body, hmac_key)];
         }
         lines.push(part_encoded);
     }
 
     lines
+}
+
+/// Serialize one receipt into `1..=4` HMAC-signed JSON lines, each strictly
+/// `<= max_part_bytes` (capped at `MAX_RECEIPT_PART_BYTES = 16 KiB` and
+/// `MAX_RECEIPT_TOTAL_BYTES = 64 KiB` across `MAX_RECEIPT_PARTS = 4` parts).
+pub fn serialize_receipt_parts_bounded(
+    body: ArReceiptBody,
+    hmac_key: Option<&[u8; 32]>,
+    max_part_bytes: usize,
+) -> Vec<String> {
+    serialize_receipt_parts_with_limits(body, hmac_key, max_part_bytes, MAX_RECEIPT_PARTS)
 }
 
 pub fn serialize_receipt_parts(body: ArReceiptBody, hmac_key: Option<&[u8; 32]>) -> Vec<String> {
